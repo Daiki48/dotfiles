@@ -39,23 +39,6 @@ impl Profile {
     }
 }
 
-pub(crate) fn operation(args: &[String]) -> Result<&str, String> {
-    operation_for(args, &Profile::load()?)
-}
-
-fn operation_for<'a>(args: &'a [String], p: &Profile) -> Result<&'a str, String> {
-    if args.len() != 5
-        || args[1] != "--repository"
-        || args[2] != p.root
-        || args[3] != "--source"
-        || args[4] != p.source
-        || !["check", "control-plane-build", "control-plane-validate"].contains(&args[0].as_str())
-    {
-        return Err("固定operation、--repository <固定worktree>、--source <review済み40桁SHA> だけを指定してください".into());
-    }
-    Ok(&args[0])
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -125,8 +108,67 @@ mod linux {
         decode_profile(&bytes, PROFILE_SHA256)
     }
 
-    pub(super) fn preflight(operation: &str) -> Result<Vec<u8>, String> {
-        preflight_for(&Profile::load()?, operation)
+    fn reviewed_target(
+        mut p: Profile,
+        args: &[String],
+        read_private: impl Fn(&Path) -> Result<Vec<u8>, String>,
+    ) -> Result<Profile, String> {
+        let [op, repo_arg, root, sha_arg, head] = args else {
+            return Err("operation、--repository、--sourceを指定してください".into());
+        };
+        if !["check", "control-plane-build", "control-plane-validate"].contains(&op.as_str())
+            || repo_arg != "--repository"
+            || sha_arg != "--source"
+            || head.len() != 40
+            || !head
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("許可operationと固定40桁SHAが必要です".into());
+        }
+        let parent = Path::new(&p.root)
+            .parent()
+            .ok_or("managed rootがありません")?;
+        let task = Path::new(root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("taskが不正です")?;
+        if !crate::codex_tools::worktree::valid_artifact_task_id(task)
+            || parent.join(task).as_os_str() != std::ffi::OsStr::new(root)
+        {
+            return Err("承認済みrepositoryのmanaged worktreeを指定してください".into());
+        }
+        let state = parent.join(".state");
+        let manifest = state.join(format!("{task}.json"));
+        let bytes = read_private(&manifest)?;
+        let b: Binding =
+            serde_json::from_slice(&bytes).map_err(|_| "managed manifestが不正です")?;
+        p.branch = b.branch;
+        p.manifest = manifest
+            .to_str()
+            .ok_or("manifest pathが不正です")?
+            .to_owned();
+        p.task_id = task.to_owned();
+        p.root = root.clone();
+        p.source = head.clone();
+        binding(&p, &bytes)?;
+        let path = state.join(format!("{task}.receipt.{head}.json"));
+        let receipt =
+            read_private(&path).map_err(|_| "固定headのreview receiptを確認できません")?;
+        crate::codex_tools::delivery::control_plane_review(
+            &receipt,
+            &p.repository,
+            &p.github_name,
+            task,
+            head,
+        )?;
+        Ok(p)
+    }
+
+    pub(super) fn preflight(args: &[String]) -> Result<(Profile, Vec<u8>), String> {
+        let p = reviewed_target(Profile::load()?, args, |path| read_file(path, true))?;
+        let blob = preflight_for(&p, &args[0])?;
+        Ok((p, blob))
     }
 
     fn identity(uid: u32, euid: u32, gid: u32, egid: u32) -> Result<(), String> {
@@ -239,7 +281,8 @@ mod linux {
 
     fn binding(p: &Profile, bytes: &[u8]) -> Result<(), String> {
         let b: Binding = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if b.version != 1
+        if !crate::codex_tools::worktree::valid_branch(&b.branch)
+            || b.version != 1
             || b.status != "ready"
             || b.task_id != p.task_id
             || b.repository != p.repository
@@ -411,9 +454,9 @@ mod linux {
         Ok(file)
     }
 
-    pub(super) fn run(operation: &str) -> Result<(), String> {
-        let p = Profile::load()?;
-        let blob = preflight_for(&p, operation)?;
+    pub(super) fn run(args: &[String]) -> Result<(), String> {
+        let (p, blob) = preflight(args)?;
+        let operation = args[0].as_str();
         if operation == "check" {
             println!("承認済みsource/task/executor/出力先の検査成功 (build未実行)");
             return Ok(());
@@ -429,6 +472,91 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn malformed_commands_never_read_task_state() {
+            for args in [
+                vec![
+                    "install",
+                    "--repository",
+                    TEST_ROOT,
+                    "--source",
+                    TEST_SOURCE,
+                ],
+                vec![
+                    "control-plane-build",
+                    "--repository",
+                    TEST_ROOT,
+                    "--source",
+                    "HEAD",
+                ],
+                vec![
+                    "control-plane-validate",
+                    "--repository",
+                    TEST_ROOT,
+                    "--source",
+                    TEST_SOURCE,
+                    "extra",
+                ],
+            ] {
+                assert!(
+                    reviewed_target(
+                        fixture_profile(),
+                        &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                        |_| panic!("unexpected read")
+                    )
+                    .is_err()
+                );
+            }
+        }
+        #[test]
+        fn new_task_and_head_require_their_own_review() {
+            let root = "/fixture/worktrees/issue-24";
+            let first = "b".repeat(40);
+            let next = "c".repeat(40);
+            let p = fixture_profile();
+            let manifest = serde_json::json!({"version":1, "status":"ready", "task_id":"issue-24",
+                "repository":p.repository, "common_git_dir":p.common, "github_name":p.github_name,
+                "worktree":root, "branch":"fix/next"});
+            let mut receipt = crate::codex_tools::delivery::tests::receipt_v6("high", false);
+            receipt["repository"] = p.github_name.into();
+            let resolve = |head: &str,
+                           root: &str,
+                           manifest: &serde_json::Value,
+                           receipt: &serde_json::Value| {
+                reviewed_target(
+                    fixture_profile(),
+                    &["check", "--repository", root, "--source", head].map(str::to_owned),
+                    |path| {
+                        let file = path
+                            .strip_prefix("/fixture/worktrees/.state")
+                            .map_err(|_| "state")?;
+                        if file == Path::new("issue-24.json") {
+                            Ok(serde_json::to_vec(manifest).unwrap())
+                        } else if file == Path::new(&format!("issue-24.receipt.{head}.json")) {
+                            Ok(serde_json::to_vec(receipt).unwrap())
+                        } else {
+                            Err("証拠なし".into())
+                        }
+                    },
+                )
+            };
+            assert!(resolve(&first, root, &manifest, &receipt).is_ok());
+            assert!(resolve(&next, root, &manifest, &receipt).is_err());
+            receipt["head_sha"] = next.clone().into();
+            assert!(resolve(&next, root, &manifest, &receipt).is_ok());
+            for wrong in [
+                "/other/issue-24",
+                "/fixture/worktrees/task-other",
+                "/fixture/worktrees/../worktrees/issue-24",
+            ] {
+                assert!(resolve(&next, wrong, &manifest, &receipt).is_err());
+            }
+            let mut foreign = manifest.clone();
+            foreign["repository"] = "/other".into();
+            assert!(resolve(&next, root, &foreign, &receipt).is_err());
+            receipt["independent_review_passed"] = false.into();
+            assert!(resolve(&next, root, &manifest, &receipt).is_err());
+        }
         #[test]
         fn approval_requires_pinned_bytes_and_strict_schema() {
             let valid = serde_json::to_vec(&fixture_profile()).unwrap();
@@ -596,34 +724,17 @@ mod linux {
             assert!(output("control-plane-build", &root, uid).is_err());
             fs::remove_file(root).unwrap();
         }
-
-        #[test]
-        #[ignore = "承認済みGasoStudy hostの固定sourceを読み取り検査する"]
-        fn approved_host_preflight_without_build() {
-            let p = Profile::load().unwrap();
-            if Path::new(&p.output)
-                .join("control-plane.tar.gz")
-                .try_exists()
-                .unwrap()
-            {
-                // 既存artifactを保護したままvalidateの事前検査だけを行う。
-                assert!(preflight_for(&p, "check").is_err());
-                preflight_for(&p, "control-plane-validate").unwrap();
-            } else {
-                preflight_for(&p, "check").unwrap();
-            }
-        }
     }
 }
 
-pub(crate) fn preflight(operation: &str) -> Result<(), String> {
+pub(crate) fn preflight(args: &[String]) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        linux::preflight(operation).map(|_| ())
+        linux::preflight(args).map(|_| ())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = operation;
+        let _ = args;
         Err("Linux専用入口です".into())
     }
 }
@@ -637,14 +748,13 @@ pub(crate) fn entrypoint<I: IntoIterator<Item = OsString>>(args: I) -> i32 {
         })
         .collect::<Result<Vec<_>, _>>()
         .and_then(|args| {
-            let operation = operation(&args)?;
             #[cfg(target_os = "linux")]
             {
-                linux::run(operation)
+                linux::run(&args)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                preflight(operation)
+                preflight(&args)
             }
         });
     match result {
@@ -670,70 +780,4 @@ fn fixture_profile() -> Profile {
         "task_id":"task-reviewed", "repository":"/fixture/repository", "github_name":"fixture/repository",
         "branch":"fix/reviewed", "origin":"https://github.com/fixture/repository.git"
     })).unwrap()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const ROOT: &str = TEST_ROOT;
-    const SOURCE: &str = TEST_SOURCE;
-    #[test]
-    fn only_fixed_source_and_operations_are_accepted() {
-        for id in ["check", "control-plane-build", "control-plane-validate"] {
-            assert!(
-                operation_for(
-                    &[id, "--repository", ROOT, "--source", SOURCE].map(str::to_string),
-                    &fixture_profile()
-                )
-                .is_ok()
-            );
-        }
-        for args in [
-            vec!["python-policy", "--repository", ROOT, "--source", SOURCE],
-            vec![
-                "control-plane-build",
-                "--repository",
-                ROOT,
-                "--source",
-                "HEAD",
-            ],
-            vec![
-                "control-plane-build",
-                "--repository",
-                ROOT,
-                "--source",
-                "1111111",
-            ],
-            vec![
-                "control-plane-build",
-                "--repository",
-                "/tmp",
-                "--source",
-                SOURCE,
-            ],
-            vec![
-                "control-plane-build",
-                "--repository",
-                ROOT,
-                "--source",
-                "0000000000000000000000000000000000000000",
-            ],
-            vec![
-                "control-plane-build",
-                "--repository",
-                ROOT,
-                "--source",
-                SOURCE,
-                "extra",
-            ],
-        ] {
-            assert!(
-                operation_for(
-                    &args.into_iter().map(str::to_string).collect::<Vec<_>>(),
-                    &fixture_profile()
-                )
-                .is_err()
-            );
-        }
-    }
 }

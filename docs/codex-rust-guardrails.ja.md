@@ -88,7 +88,7 @@ managed binaryの配置先を同一hashへ更新します。途中失敗時はjo
 ## GasoStudyの固定control-plane入口
 
 今回承認された非sudo control-plane build/validateだけを、installed helperへ接続します。
-承認済みworktreeと40桁source SHAを、非公開の引き継ぎから転記して使います。
+対象の managed worktree とレビュー済みの40桁 source SHA を指定します。
 以下のplaceholderは実際の固定値へ置換し、それぞれ独立commandで実行します。
 
 ```console
@@ -106,7 +106,12 @@ OS accountのhomeにある`.codex/control-plane-approval.json`を、同一UID所
 group/world権限なしで配置します。設定全体のSHA256はinstalled binaryへ固定し、推測照合を避ける
 ランダム256-bit nonceも設定に含めます。欠落・digest不一致・未知field・不正schemaは拒否します。
 HOME/CODEX_HOME、argv、任意の設定fileから対象を切り替える入口はありません。
-設定とpinの更新は、対象を改めてreviewし、非公開設定の配置とbinaryの導入を一緒に行います。
+この設定から親リポジトリ、common Git、origin、managed worktree の親、実行器のパスと
+digest、出力先を取得します。既存形式の設定はそのまま使えます。task やコミットの更新時には
+同じ設定を保持し、指定先の ready manifest と該当 head の delivery receipt を使います。
+receipt は通常の `codex-delivery record-review` で作成し、現行の通常形式、独立レビュー完了、
+テスト成功、修正必須指摘ゼロ、対象 task・repository・head の一致を検査します。
+Issue にあるレビューの要約だけでは実行できません。
 
 hookはPATH上の名前、単一command、固定repository、固定SHA・IDを検査し、実行中hookと同じbytesのinstalled
 helperへrewriteします。helperは実行直前にもUID/GID 1000、固定repository/common Git、ready manifest、
@@ -117,7 +122,8 @@ executorはSHA256検査後にsealed memfdへ固定し、7つの固定環境変�
 
 出力は承認設定の固定directory内の`control-plane.tar.gz`だけです。build/checkは既存artifactを
 上書きせず拒否します。validateは同一UIDの通常file、0600、link数1、サイズ上限を確認します。
-このhostとsourceに限定した入口であり、別SHA・task・pathへの変更は新たなreviewを必要とします。
+新しい task や SHA では、その対象のレビューと receipt が必要です。実行器やホストの許可範囲を
+変更する場合に、ホスト側設定とバイナリの更新を行います。
 任意shell file/stdin、Git pipe、wrapper、追加argv・環境指定は許可しません。
 製品artifactのJIT経路、installed Python検証4 ID、root/CD/productionのauthorityは変更しません。
 

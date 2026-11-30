@@ -2882,6 +2882,22 @@ fn receipt(
     validate_legacy_decision(version, &risk_value, &decision_value, &gate)?;
     Ok(normalized)
 }
+pub(super) fn control_plane_review(
+    bytes: &[u8],
+    root: &str,
+    repository: &str,
+    task: &str,
+    head: &str,
+) -> std::result::Result<(), String> {
+    let payload: Value = serde_json::from_slice(bytes).map_err(|_| "review receiptが不正です")?;
+    if payload["version"] != RECEIPT_VERSION || payload["independent_review_passed"] != true {
+        return Err("現在形式の独立review receiptが必要です".into());
+    }
+    receipt(&payload, Path::new(root), task, head, Some(repository))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn load_receipt(
     root: &Path,
     task: &str,
@@ -6300,7 +6316,7 @@ pub fn entrypoint(args: impl IntoIterator<Item = OsString>) -> i32 {
 pub(super) mod authorization_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -6498,7 +6514,7 @@ mod tests {
         ])
     }
 
-    pub(super) fn receipt_v6(risk_value: &str, specialist: bool) -> Value {
+    pub(in crate::codex_tools) fn receipt_v6(risk_value: &str, specialist: bool) -> Value {
         receipt_v6_with_review(risk_value, true, specialist)
     }
 
