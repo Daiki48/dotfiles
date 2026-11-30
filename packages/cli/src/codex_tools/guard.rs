@@ -5902,11 +5902,7 @@ fn blocked_reason(command: &str, cwd: Option<&str>, depth: usize) -> Option<Stri
                     "control-plane helperはwrapperなしでPATHから直接実行してください".into(),
                 );
             }
-            let operation = match super::gasostudy::operation(&tokens[1..]) {
-                Ok(value) => value,
-                Err(reason) => return Some(reason),
-            };
-            if let Err(reason) = super::gasostudy::preflight(operation) {
+            if let Err(reason) = super::gasostudy::preflight(&tokens[1..]) {
                 return Some(reason);
             }
         }
