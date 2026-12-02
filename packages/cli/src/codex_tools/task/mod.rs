@@ -897,7 +897,7 @@ fn close_unmerged_with(
     closed: ClosedUnmerged,
     verify: impl FnOnce(&Task) -> Result<()>,
     matches_head: impl Fn(&Path, &str, &str) -> Result<bool>,
-    release_lane: impl FnOnce(&Task, &ClosedUnmerged) -> Result<bool>,
+    release_lane: impl FnOnce(&Task, &ClosedUnmerged) -> Result<&'static str>,
 ) -> Result<Value> {
     if !valid_id(task_id) || !valid_closed_unmerged(closed.pr, &closed.head, &closed.reason) {
         return Err("task ID・PR・固定head・終了理由を確認してください".into());
@@ -935,7 +935,8 @@ fn close_unmerged_with(
     }
     // GitHubでclosedかつ未mergeと照合済みのPRだけ、番号・headが一致する納品予約を解放する。
     // 記録済みのtaskで再実行した場合も、残った予約を解放できる。
-    let lane_released = release_lane(&task, &closed)?;
+    let lane = release_lane(&task, &closed)?;
+    let lane_released = lane == "released";
     let recorded = task.closed_unmerged.as_ref() != Some(&closed);
     if recorded {
         task.closed_unmerged = Some(closed);
@@ -960,6 +961,8 @@ fn close_unmerged_with(
         "disposition": "closed-unmerged",
         "recorded": recorded,
         "lane_released": lane_released,
+        // released・absent（このPRの予約なし）・mismatch（同じPRの予約がtaskかheadの不一致で残る）
+        "lane": lane,
     }))
 }
 
@@ -3324,7 +3327,11 @@ mod tests {
                     assert_eq!(released_task.id, task.id);
                     assert_eq!(released_pr, &closed);
                     released.set(released.get() + 1);
-                    Ok(released.get() == 1)
+                    Ok(if released.get() == 1 {
+                        "released"
+                    } else {
+                        "absent"
+                    })
                 },
             )
         };
@@ -3344,6 +3351,7 @@ mod tests {
         let second = record(|_| Ok(())).unwrap();
         assert_eq!(second["recorded"], false);
         assert_eq!(second["lane_released"], false);
+        assert_eq!(second["lane"], "absent");
         assert_eq!(released.get(), 2);
         let saved = context.load(&task.id).unwrap();
         assert_eq!(saved.closed_unmerged.as_ref(), Some(&closed));

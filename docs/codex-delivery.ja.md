@@ -260,7 +260,9 @@ repository単位の納品予約は`worktrees/.delivery-lane/repository-<repo_key
 codex-task close-unmerged --task-id <TASK_ID> --pr <PR> --head <HEAD_SHA> --reason '<未mergeで閉じた理由>'
 ```
 
-GitHub上でそのPRがclosedかつ未mergeで、PR番号・task・headが予約の記録と一致するときだけ解放します。openやmerge済みのPR、別headの予約、他のtaskの予約は変更しません。予約がownerならownerを外し（修復taskの親が保留されていればそれを戻し）、保留中の親なら一覧から外します。結果の`lane_released`が`true`なら解放済みで、後続PRの`authorize-ci`を再実行できます。記録済みのtaskでも同じcommandを再実行すれば解放できます。
+GitHub上でそのPRがclosedかつ未mergeで、PR番号・task・headが予約の記録と一致するときだけ解放します。openやmerge済みのPR、別headの予約、他のtaskの予約は変更しません。予約がownerならownerを外し（修復taskの親が保留されていればそれを戻し）、保留中の親なら一覧から外します。結果の`lane_released`が`true`（`lane`が`released`）なら解放済みで、後続PRの`authorize-ci`を再実行できます。記録済みのtaskでも同じcommandを再実行すれば解放できます。
+
+`lane`が`absent`ならこのPRの予約はありません。`mismatch`は、同じPR番号の予約があるもののtaskか記録headが一致しないため保持したことを示します。予約の確保後にPRへ追加pushし、`authorize-ci`を再実行しないまま閉じるとこの状態になります。閉じる前に最新headで`authorize-ci`を再実行して予約のheadを更新してください。既に閉じた場合も状態fileは編集せず、`mismatch`の結果とtask IDを添えてDaikiへ判断を求めます。納品予約の状態が不正な場合は`close-unmerged`自体が失敗し、記録も解放も行いません。
 
 repository別の記録がまだない場合は、旧`worktrees/.delivery-lane/state.json`から同じrepositoryの所有者を引き継ぎます。更新はrepository別の記録に保存し、旧共有ファイルは保持します。別repositoryのCI、納品、修復は独立して進みます。手動の`capacity.json`設定、CI容量照会、hosted exemption、repository間の予約移譲は廃止しました。
 

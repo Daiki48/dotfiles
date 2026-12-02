@@ -58,7 +58,9 @@ task は paused のままで、worktree、branch、成果物、delivery 記録�
 完了条件は満たしません。明示的に `resume` するとこの記録は失効します。
 
 そのPRがrepository単位の納品予約を持っていた場合は、GitHubでclosedかつ未mergeと照合できた後に、
-PR番号・task・headが予約の記録と一致する予約だけを解放します（結果の`lane_released`）。
+PR番号・task・headが予約の記録と一致する予約だけを解放します（結果の`lane_released`と`lane`）。
+`lane`が`mismatch`なら同じPRの予約が別headで残っています。対処は[deliveryガイド](codex-delivery.ja.md)の
+「CI起動と納品予約」を参照してください。
 openやmerge済みのPRでは照合の段階で拒否し、予約は変更しません。記録済みのtaskで再実行しても、
 残っている予約を解放できます。解放後は同じrepositoryの後続PRで`codex-delivery authorize-ci`を
 再実行してください。状態fileを手で編集する必要はありません。

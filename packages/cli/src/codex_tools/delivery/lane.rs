@@ -112,29 +112,53 @@ fn release_state(state: &mut State, repository: &str, task: &str, pr: u64) -> Re
     Ok(())
 }
 
+/// 未mergeで閉じたPRの予約を解放した結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClosedRelease {
+    /// 番号・task・headが一致する予約を解放した。
+    Released,
+    /// このPRの予約は無い。
+    Absent,
+    /// 同じPR番号の予約はあるが、taskかheadが記録と一致しないため保持した。
+    Mismatch,
+}
+
+impl ClosedRelease {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            ClosedRelease::Released => "released",
+            ClosedRelease::Absent => "absent",
+            ClosedRelease::Mismatch => "mismatch",
+        }
+    }
+}
+
 /// 未mergeで閉じたPRの予約を外す。PR番号・task・固定headが記録と一致するものだけを対象にし、
-/// ownerなら保留中の修復元へ戻し、保留中なら一覧から外す。外したかどうかを返す。
+/// ownerなら保留中の修復元へ戻し、保留中なら一覧から外す。
 fn release_closed_state(
     state: &mut State,
     repository: &str,
     task: &str,
     pr: u64,
     head: &str,
-) -> Result<bool> {
+) -> Result<ClosedRelease> {
     validate(state)?;
-    let matches = |scope: &Scope| {
-        scope.repository.eq_ignore_ascii_case(repository)
-            && scope.task == task
-            && scope.pr == pr
-            && scope.head == head
-    };
+    let same_pr =
+        |scope: &Scope| scope.repository.eq_ignore_ascii_case(repository) && scope.pr == pr;
+    let matches = |scope: &Scope| same_pr(scope) && scope.task == task && scope.head == head;
     if state.owner.as_ref().is_some_and(matches) {
         state.owner = state.suspended.pop();
-        return Ok(true);
+        return Ok(ClosedRelease::Released);
     }
     let before = state.suspended.len();
     state.suspended.retain(|scope| !matches(scope));
-    Ok(state.suspended.len() != before)
+    if state.suspended.len() != before {
+        return Ok(ClosedRelease::Released);
+    }
+    if state.owner.iter().chain(&state.suspended).any(same_pr) {
+        return Ok(ClosedRelease::Mismatch);
+    }
+    Ok(ClosedRelease::Absent)
 }
 
 fn root() -> Result<PathBuf> {
@@ -283,7 +307,12 @@ fn release_at(root: &Path, repository: &str, task: &str, pr: u64) -> Result<()> 
 
 /// GitHubでclosedかつ未mergeと確認済みのPRについて、予約を解放する。
 /// 呼び出し側がPRの状態とheadを照合してから使う。
-pub(super) fn release_closed(repository: &str, task: &str, pr: u64, head: &str) -> Result<bool> {
+pub(super) fn release_closed(
+    repository: &str,
+    task: &str,
+    pr: u64,
+    head: &str,
+) -> Result<ClosedRelease> {
     release_closed_at(&root()?, repository, task, pr, head)
 }
 
@@ -293,15 +322,15 @@ fn release_closed_at(
     task: &str,
     pr: u64,
     head: &str,
-) -> Result<bool> {
+) -> Result<ClosedRelease> {
     let _lock =
         super::super::task::store::Lock::acquire_short(&root.join("state.lock")).map_err(error)?;
     let mut state = repository_state(root, repository)?;
-    let released = release_closed_state(&mut state, repository, task, pr, head)?;
-    if released {
+    let outcome = release_closed_state(&mut state, repository, task, pr, head)?;
+    if outcome == ClosedRelease::Released {
         save_repository(root, repository, &state)?;
     }
-    Ok(released)
+    Ok(outcome)
 }
 
 pub(super) fn admission_available(
@@ -529,19 +558,38 @@ mod tests {
         let next = scope("task-next", 2);
         assert!(!admission_available(&home, &next, None).unwrap());
 
-        // 番号・task・headのどれかが記録と違えば解放しない。
+        // 番号・task・headのどれかが記録と違えば解放しない。同じPR番号の予約が残る場合は区別して返す。
         let other_head = "c".repeat(40);
-        for (task, pr, head) in [
-            ("task-closed", 1, other_head.as_str()),
-            ("task-closed", 9, closed.head.as_str()),
-            ("task-other", 1, closed.head.as_str()),
+        for (task, pr, head, expected) in [
+            (
+                "task-closed",
+                1,
+                other_head.as_str(),
+                ClosedRelease::Mismatch,
+            ),
+            (
+                "task-other",
+                1,
+                closed.head.as_str(),
+                ClosedRelease::Mismatch,
+            ),
+            (
+                "task-closed",
+                9,
+                closed.head.as_str(),
+                ClosedRelease::Absent,
+            ),
         ] {
-            assert!(!release_closed_at(&root, &closed.repository, task, pr, head).unwrap());
+            assert_eq!(
+                release_closed_at(&root, &closed.repository, task, pr, head).unwrap(),
+                expected
+            );
             assert!(!admission_available(&home, &next, None).unwrap());
         }
 
-        assert!(
-            release_closed_at(&root, "Example/Product", "task-closed", 1, &closed.head).unwrap()
+        assert_eq!(
+            release_closed_at(&root, "Example/Product", "task-closed", 1, &closed.head).unwrap(),
+            ClosedRelease::Released
         );
         assert!(
             repository_state(&root, &closed.repository)
@@ -552,8 +600,9 @@ mod tests {
         assert!(admission_available(&home, &next, None).unwrap());
         admit_at(&root, next.clone(), None).unwrap();
         // 再実行しても後続の予約は変えない。
-        assert!(
-            !release_closed_at(&root, &closed.repository, "task-closed", 1, &closed.head).unwrap()
+        assert_eq!(
+            release_closed_at(&root, &closed.repository, "task-closed", 1, &closed.head).unwrap(),
+            ClosedRelease::Absent
         );
         assert_eq!(
             repository_state(&root, &next.repository).unwrap().owner,
@@ -568,7 +617,7 @@ mod tests {
         let parent = scope("task-parent", 1);
         claim_state(&mut state, parent.clone(), None).unwrap();
         claim_state(&mut state, scope("task-repair", 2), Some("task-parent")).unwrap();
-        assert!(
+        assert_eq!(
             release_closed_state(
                 &mut state,
                 "example/product",
@@ -576,7 +625,8 @@ mod tests {
                 1,
                 &parent.head
             )
-            .unwrap()
+            .unwrap(),
+            ClosedRelease::Released
         );
         assert_eq!(state.owner.as_ref().unwrap().task, "task-repair");
         release_state(&mut state, "example/product", "task-repair", 2).unwrap();
