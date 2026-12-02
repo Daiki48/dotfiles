@@ -19,63 +19,28 @@ workflowは`contents: read`だけを要求し、credentialをcheckout後に保�
 `pull_request_target`は使用せず、forkや未信頼branchのコードへsecretを渡しません。
 path filterは設定しないため、required checkがskipされてpendingのまま残る経路を作りません。
 
-## hookと明示確認の境界
+## ローカルguardの範囲
 
-通常のIssue・PR lifecycleは、hookがcurrent repository、単一対象、正規形の引数、送信内容を
-検査した上で自律実行します。force pushや削除は、検査を外して直接許可せずhard denyを維持します。
+Codex・Claude Code・Antigravity CLIのPreToolUse hook（`~/.codex/hooks/block-git-write`）と
+Git global hook（`~/.config/git/hooks`）が、設定で強制する規則だけを検査します。
 
-読み取り操作も、外部command実行、別repository参照、file書き込みへ変わらない正規形だけを
-許可します。代表的な許可形は次のとおりです。
+- GitHub操作は`gh`で行い、GitHub APIへのHTTP client直接呼出しを拒否する
+- commit message、Issue・PRの本文とcommentにAI署名・生成表記・sessionリンクを含めない
+  （`--body-file`で渡した本文fileも検査する）
+- 保護branchへの直接push、leaseなしのforce push、remote ref・tagの削除、`--no-verify`や
+  `core.hooksPath`の上書き、release・repository設定・secret・workflowの手動実行を拒否する
+- `gh pr merge`は、PRのcheckがすべて成功している場合だけ許可する
 
-```sh
-git worktree list --porcelain
-git worktree list --porcelain -z
-git ls-remote --branches origin refs/heads/<作業branch>
-git -C <同一repositoryの検証済みmanaged worktree> status --short
-codex-delivery record-review --help
-```
-
-`git ls-remote --heads`はGitの後方互換aliasとして受け付けますが、新しい利用では
-`--branches`を使用します。任意URL、追加ref、glob、`--upload-pack`、`--server-option`、
-別repositoryを指す`git -C`、その他のGit global optionは許可しません。Git、GitHub CLI、
-`codex-worktree`、`codex-delivery`のshell redirectionも、読み取りに見せかけたfile書き込みを
-避けるため拒否します。
-
-GitHub Actionsのrun取消は、次の正規形だけを例外的なwrite allowlistとします。
-
-```sh
-gh run cancel <正の数値run ID> --repo <current originのowner/repository>
-```
-
-hookは実行前に固定したread-only REST GETで同じrepositoryとrun IDをread-backし、run ID、
-repository、cancel URL、status、conclusionが一致することを確認します。公式にcancel対象として
-案内されている`queued`または
-`in_progress`だけを許可し、完了済み、別repository、取得不能、競合状態ではfail closedにします。
-`GH_CONFIG_DIR`、proxy・CA override、`http_unix_socket`による接続先変更も拒否し、probe出力は
-timeoutとサイズ上限を適用しながら読み取ります。
-read-back後にrunが完了するraceではcancel側が失敗するだけで、別runへ対象を切り替えません。
-`--force`、追加option、runのdelete・rerun、その他のGitHub writeはこの例外へ含めません。
-
-GitHub GraphQLは`query`でもfield指定によりPOSTになるため、直接の
-`gh api graphql -f/-F ...`を読み取りとして一括許可しません。固定queryと対象検証を持つ
-専用helperだけを信頼経路にします。helper名が検索commandや`command -v`の引数に現れるだけでは
-実行と扱いませんが、wrapperやPython interpreterのscript operandからhelperを起動する形は
-引き続き拒否します。任意program内部から生成されるcommandまでは解析しないため、sandboxやrulesとの
-多層防御を維持します。
-
-Codexの[`PreToolUse` hook](https://learn.chatgpt.com/docs/hooks)は現時点で承認要求を新規に
-発生させられません。そのため、危険操作を
-「Daikiの確認後だけCodexが実行」へ移す場合は、対象の退避・repository・refを検査する専用helperと、
-毎回確認する[`prompt` rule](https://learn.chatgpt.com/docs/agent-configuration/rules)を組み合わせます。その経路が実装・検証されるまでは、確認済みという
-会話上の事実だけでhard denyを迂回しません。
+rebase、merge、cherry-pick、stash、conflict解消、読み取りと書き込みを含むcommandの連結は、
+各エージェントの安全機構（Claude Code auto mode、Codex auto-review、Antigravity auto mode）に任せます。
+ローカルguardは運用上の検査であり、hookを通らないprogramやdesktop appのGitHub連携は対象外です。
 
 <a id="github-write-examples"></a>
 
-## Issue・Draft PRの本文を送る正規形
+## Issue・PRの本文を送る例
 
-送信する本文を `/tmp` 配下の自分が所有する通常ファイル（UTF-8、256 KiB 以下）に保存します。
-タイトルと本文全体を読み、公開できる情報だけが含まれていることを確認します。
-確認したファイルの絶対パスを `--body-file` に渡し、各操作を単独で実行します。
+本文はfileに保存して`--body-file`で渡すと、送信前に全文を確認しやすくなります。
+タイトルと本文全体を読み、公開できる情報だけが含まれていることを確認してから送信します。
 
 以下は架空の例です。実行時は `--repo` を現在の origin に合わせ、編集・コメントには対象の番号を1件だけ指定します。
 
@@ -85,8 +50,7 @@ gh issue edit 42 --repo example/project --body-file /tmp/example-issue.md
 gh issue comment 42 --repo example/project --body-file /tmp/example-comment.md
 ```
 
-Draft PR は `gh pr create --draft` で始め、origin の default branch と、
-clean な managed worktree から push 済みの作業ブランチを指定します。
+PR は origin の default branch と、push 済みの作業ブランチを指定して作成します。
 本文には関連する Issue を「関連 Issue #42」のように記載できます。
 
 ```sh
@@ -160,12 +124,15 @@ Codexを再起動して新しいrulesとhook/helperを読み込んでくださ�
 - bypass actorなし
 
 required review数は0です。個人repositoryで同一actorの形式的なself approvalを要求せず、
-review済みhead SHAの固定とrisk-based reviewは`codex-delivery`による完了フローで担保します。
+review済みhead SHAの確認とrisk-based reviewはエージェントの作業規約（`.codex/AGENTS.md`）で扱います。
 この構成だけでは、PR作者が`required-ci` workflow自体を変更する攻撃をGitHub上で完全には
 防げません。#24ではworkflow差分を含む固定head SHAを独立reviewし、check名だけでなく実行内容も
 確認します。独立したreview identityを用意できる場合は、CODEOWNERSとrequired approvalを再検討します。
 
-## GitHub Free/private profile
+## GitHub Free/private profile（`codex-delivery`を使う場合）
+
+この節と次の節は、任意の道具である`codex-delivery`のgateを使う場合の条件です。通常の作業では、
+必要なcheckの成功・conflictなし・最新baseを確認して`gh pr merge`でmergeします。
 
 Rulesetを利用できないGitHub Free/private repositoryは、既定のstrict gateを暗黙に緩和しません。
 `--gate-mode github-free-private`を明示したcurrent private repositoryだけが低保証profileを使用できます。
@@ -194,9 +161,9 @@ GitHub-hosted/self-hostedの選択は各jobの`runs-on`をそのまま尊重し�
 riskと分離し、根拠を確定できる場合は`record-review`、Daikiだけが決められる事項がある場合だけ
 `approve-review`を使います。Rulesetを利用可能になった場合はstrict gateへ戻せます。
 
-## Delivery gate（Issue #24）
+## Delivery gate（Issue #24、`codex-delivery`を使う場合）
 
-Draft PR作成後は、PRのrepository、base branch、head branch、head SHAを固定し、固定SHAに対する
+`codex-delivery`を使う場合、Draft PR作成後は、PRのrepository、base branch、head branch、head SHAを固定し、固定SHAに対する
 testとriskに応じたreview（low/mediumはmain agentのself-review、highは独立review、criticalは必要時の専門review）の完了証拠をreceiptへ記録し、
 CIとGitHub review状態はdelivery直前にも再取得します。
 review後にpushされた場合、以前のreceipt、review、CIを
@@ -221,9 +188,8 @@ riskはreview深度を決め、decision requirementとは分離します。仕�
 不可逆性、重大な残存リスク受容などDaikiだけが決められる場合は、回答後だけ`approve-review`を使います。
 技術gateの失敗や不明状態はapprovalで迂回しません。
 
-Ready化、merge、main同期、cleanupは`codex-delivery deliver`と`finish`だけが行う経路です。
-直接の`gh pr merge`、直接のReady化、`git worktree remove/prune`や任意branch削除でこのgateを
-迂回しません。merge後は人間用checkoutをmain・cleanに確認し、fetch後の`git merge --ff-only origin/main`だけで同期して
+`codex-delivery`で始めたtaskは、`deliver`と`finish`でReady化、merge、main同期、cleanupまで進めます。
+途中で直接の`gh pr merge`へ切り替える場合も、上記のcheck・conflict・最新baseの条件を確認します。merge後は人間用checkoutをmain・cleanに確認し、fetch後の`git merge --ff-only origin/main`だけで同期して
 local main=`origin/main`を検証します（`ff-only`はlocal同期の条件であり、Rulesetのmerge methodを
 変更するものではありません）。
 

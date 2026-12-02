@@ -1,6 +1,10 @@
 # Codex delivery運用ガイド
 
-このガイドは、Draft PR作成後の完了条件を定義します。Draft PRは中間点であり、完了では
+`codex-delivery`は任意の道具です。通常の作業では、必要なcheckの成功・conflictなし・最新baseを確認して
+`gh pr merge`でmergeし、mainを同期してworktreeを片付ければ完了です。固定SHAのreceiptやlive gateを
+残したい場合と、`codex-task`の並行taskが内部で使う場合に、このガイドの経路を使います。
+
+このガイドは、`codex-delivery`を使う場合のDraft PR作成後の完了条件を定義します。Draft PRは中間点であり、完了では
 ありません。レビュー済みの正確なcommitだけをReady化・mergeし、merge後のmain同期と
 managed worktree cleanupまでを同じdeliveryとして扱います。
 

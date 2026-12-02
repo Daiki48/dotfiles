@@ -171,22 +171,13 @@ conclusion. This mode is never a fallback for a failed, pending, or unavailable 
 通常のCI必須gateは維持し、不明なYAMLやPR CIをlocal検証へ切り替えません。登録済みの使い捨てartifact内に作成したGit fixtureは
 所有情報と使用状況を検証して回収します。汎用cacheのGit repository、外部symlink先、source、別taskは引き続き保護します。
 
-For a change, build, or fix request, Codex autonomously investigates, implements, and
-verifies the requested scope. Plans, subagents, commits, pushes, Draft PRs, and the delivery
-loop are used when the task or an explicit request warrants them. 小さく局所的なlow/medium変更は
-local検証とmain agentのself-reviewで完了し、commit、push、PR、独立reviewへ自動的に広げません。highは
-固定head SHAの独立reviewを1つ、criticalは別の高リスク境界が実在する場合だけ専門reviewを1つ追加します。
-actionable=0、未解決thread=0、GitHubが成功として扱う固定head check、またはworkflow不在時のlocal検証を満たし、
-仕様・既存権限・rollback・検証を
-Codexが確定できる場合に`codex-delivery`がReady、merge、mainのfetch後の`merge --ff-only`、
-managed cleanupまで進めます。delivery安全境界、auth/secrets、production、不可逆migration、
-breaking changeはhigh/criticalとしてreviewを強化しますが、riskだけで確認待ちにしません。
-product decision、追加権限、費用、不可逆性、重大な残存リスク受容が必要な場合だけ
-`approve-review`を使います。release、force push、protected-branch push、任意削除、material
-scope expansionは引き続き手動です。詳しい条件は
-[Codex delivery運用ガイド](docs/codex-delivery.ja.md)を参照してください。GitHub Free/private modeは
-server-side強制がないためriskをhigh/criticalへ引き上げますが、decision assessmentがautonomousなら
-確認待ちせずdeliveryできます。
+For a change, build, or fix request, each agent autonomously investigates, implements, and
+verifies the requested scope, then commits, opens a PR, waits for the checks, merges with
+`gh pr merge`, syncs `main`, and removes its worktree. low/mediumの変更はself-review、highは固定head SHAの
+独立reviewを1つ行います。riskだけで確認待ちにせず、product decision、追加権限、費用、不可逆性、
+重大な残存リスク受容だけをDaikiへ確認します。release、protected-branch push、任意削除、material
+scope expansionは引き続き手動です。固定SHAのreceiptやlive gateを残したい場合は、任意で
+[`codex-delivery`](docs/codex-delivery.ja.md)を使えます。
 
 `~/.codex/AGENTS.md`, `~/.codex/rules/default.rules`,
 `~/.agents/skills`, and `~/.codex/agents` are symlinked from this repository.

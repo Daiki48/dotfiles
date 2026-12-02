@@ -52,14 +52,9 @@ proxyや`http_unix_socket`などの既存設定を引き継ぎません。browse
 監査結果は「検査済みで許容」「危険を検出」「検証不能」の3段階とし、許容だけをcommit対象にします。hookによる
 秘密情報を保持し得るpathの拒否と、検査可能なtext差分の秘密情報・AI帰属検査はbinaryを許可する場合も維持します。
 
-`PreToolUse`のdenyは、stableな`codex-guard:<rule-id>`、直接理由、安全上の根拠、次に取る操作、未実行であることを
-`systemMessage`と`permissionDecisionReason`の両方へ返します。Codexは同じ構文で再試行せず、表示された正規形または
-独立したtool callへ切り替えます。command本文や検出した秘密情報そのものはfeedbackへ複製しません。
-
-読み取り専用の`git`・`gh`は、`;`、`&&`、改行だけからなる単純chainであれば、他のcommandと連結できます。
-hookはguard対象segmentをそれぞれ独立して検証し、system Git/GitHub CLIと固定environmentへ個別にrewriteします。
-Git/GitHubの書き込み、`codex-worktree`、`codex-delivery`、`codex-discussions`、pipe、fallback/background operator、redirection、
-shell環境・cwd変更は引き続き単独の直接commandへ限定します。
+`PreToolUse` hookはcommandを書き換えず、許可するか理由付きで拒否するかだけを返します。拒否理由には
+command本文や検出した秘密情報そのものを複製しません。検査対象は`gh`の利用、AI署名、共有履歴の保護に限り、
+commandの連結やrebase・merge・conflict解消は制限しません（[GitHub運用ガイド](github-guardrails.ja.md#ローカルguardの範囲)）。
 
 `codex-worktree`は安全境界としてglobalとrepository固有の`credential.helper`を無効化します。canonicalな
 `https://github.com/<owner>/<repository>`だけは、認証情報をprivateな一時設定へsnapshotし、固定したsystem `gh`の
