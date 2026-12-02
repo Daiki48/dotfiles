@@ -319,6 +319,11 @@ pub(crate) fn codex_binary_path(home: &Path) -> Result<PathBuf> {
     trusted_user_executable(home, CODEX_RELATIVE_PATH, "Codex CLI")
 }
 
+/// home配下に利用者が導入したエージェントCLI（Claude Code・Antigravity）の実行fileを検証する。
+pub(crate) fn agent_binary_path(home: &Path, relative: &str, name: &str) -> Result<PathBuf> {
+    trusted_user_executable(home, relative, name)
+}
+
 fn codex_check(path: &Path) -> Result<()> {
     println!("\nCodex CLI version:");
     let mut command = Command::new(path);
