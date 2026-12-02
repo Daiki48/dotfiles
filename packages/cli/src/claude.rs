@@ -55,7 +55,9 @@ fn merge_settings(current: &mut Value, template: &Value) -> Result<()> {
             .context("Claude Code の設定項目にはオブジェクトが必要です")
     }
     for path in [
-        &["attribution", "commit"][..],
+        // 報告とやりとりを日本語に固定する。
+        &["language"][..],
+        &["attribution", "commit"],
         &["attribution", "pr"],
         &[
             "pluginConfigs",
@@ -85,8 +87,39 @@ fn merge_settings(current: &mut Value, template: &Value) -> Result<()> {
             list.push(hook.clone());
         }
     }
+    // GitHub操作をghへ揃える拒否ruleと、auto modeの信頼範囲は不足分だけ追加する。
+    for (path, items) in [
+        (&["permissions", "deny"][..], json!(MANAGED_DENY)),
+        (
+            &["autoMode", "environment"],
+            template["autoMode"]["environment"].clone(),
+        ),
+        (
+            &["autoMode", "allow"],
+            template["autoMode"]["allow"].clone(),
+        ),
+    ] {
+        let (key, parents) = path.split_last().unwrap();
+        let mut node = &mut *current;
+        for parent in parents {
+            node = object(node)?.entry(*parent).or_insert_with(|| json!({}));
+        }
+        let list = object(node)?
+            .entry(*key)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .context("Claude Code の設定項目には配列が必要です")?;
+        for item in items.as_array().into_iter().flatten() {
+            if !list.contains(item) {
+                list.push(item.clone());
+            }
+        }
+    }
     Ok(())
 }
+
+/// 全repositoryで共通に拒否するtool。GitHub APIはghから操作する。
+const MANAGED_DENY: &[&str] = &["WebFetch(domain:api.github.com)"];
 
 fn install_settings(directory: &Path) -> Result<()> {
     let relative = ".claude/settings.json";
@@ -197,6 +230,9 @@ pub fn setup() -> Result<()> {
         create_symlink(source, dest)?;
     }
 
+    // 6. Codex・Antigravity・人間の操作と共通のGit global hook
+    crate::git_hooks::install(&std::env::current_dir()?, &home)?;
+
     println!("\n✅ Claude Code setup completed!");
     println!("\n💡 Next step: Run 'claude' to authenticate if needed.");
 
@@ -220,7 +256,23 @@ mod tests {
         assert_eq!(result["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
         assert_eq!(result["hooks"]["PreToolUse"][0], local);
         assert_eq!(result["model"], "example");
-        assert_eq!(result["permissions"]["deny"], json!(["Bash(example)"]));
+        assert_eq!(
+            result["permissions"]["deny"],
+            json!(["Bash(example)", "WebFetch(domain:api.github.com)"])
+        );
         assert_eq!(result["attribution"], json!({"commit":"","pr":""}));
+        assert_eq!(result["language"], "japanese");
+        assert_eq!(result["autoMode"], template["autoMode"]);
+    }
+
+    #[test]
+    fn auto_mode_entries_are_appended_without_replacing_personal_entries() {
+        let template: Value =
+            serde_json::from_str(include_str!("../../../.claude/settings.json")).unwrap();
+        let mut result = json!({"autoMode":{"environment":["Personal: example"]}});
+        merge_settings(&mut result, &template).unwrap();
+        let environment = result["autoMode"]["environment"].as_array().unwrap();
+        assert_eq!(environment[0], "Personal: example");
+        assert!(environment.contains(&json!("$defaults")));
     }
 }

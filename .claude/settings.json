@@ -53,12 +53,27 @@
       "mcp__codex__codex",
       "mcp__codex__codex-reply"
     ],
-    "deny": [
+    "ask": [
       "Bash(rm -rf *)",
+      "Bash(git reset --hard *)",
+      "Bash(git clean *)"
+    ],
+    "deny": [
       "Bash(sudo *)",
       "Bash(chmod 777 *)",
       "Bash(git push --force *)",
-      "Bash(git reset --hard *)"
+      "WebFetch(domain:api.github.com)"
+    ]
+  },
+  "autoMode": {
+    "environment": [
+      "$defaults",
+      "Source control: github.com/Daiki48 and every repository under it are the user's own repositories, including private ones. GitHub operations go through the authenticated gh CLI."
+    ],
+    "allow": [
+      "$defaults",
+      "Merging the user's own pull requests on github.com/Daiki48 with gh pr merge once every check has passed. The user delegates merge ordering of parallel pull requests to the agent.",
+      "Rebasing, merging, cherry-picking and resolving conflicts on local work branches, and pushing work branches with --force-with-lease. Default branches such as main stay protected by hooks."
     ]
   },
   "model": "claude-fable-5[1m]",

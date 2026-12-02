@@ -2830,7 +2830,7 @@ fn push_preflight_reason(cwd: &str, branch: &str) -> Option<String> {
     changes_secret_reason(&names, &patch, "未push commit")
 }
 
-fn contains_secret(value: &str) -> bool {
+pub(crate) fn contains_secret(value: &str) -> bool {
     let ascii_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let extended_word = |byte: u8| ascii_word(byte) || byte == b'-';
     has_prefixed_token(value, concat!("github", "_pat_"), 20, ascii_word)
@@ -2877,7 +2877,7 @@ fn has_prefixed_token(
     })
 }
 
-fn ai_attribution(value: &str) -> bool {
+pub(crate) fn ai_attribution(value: &str) -> bool {
     value.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         [

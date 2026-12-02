@@ -6,6 +6,7 @@ mod codex;
 mod codex_tools;
 mod common;
 mod ghostty;
+mod git_hooks;
 mod mise;
 mod neovim;
 mod tmux;
@@ -96,20 +97,19 @@ where
 {
     match executable.file_name().and_then(|name| name.to_str()) {
         Some("block-git-write") => {
+            use codex_tools::agent_guard::{self, Agent};
             let args: Vec<_> = args.into_iter().collect();
-            Some(
-                if args == [OsString::from("--completion-stop")]
-                    || args == [OsString::from("--claude-stop")]
-                {
-                    codex_tools::worktree::completion::hook_entrypoint(
-                        args == [OsString::from("--claude-stop")],
-                    )
-                } else if args.is_empty() || args == [OsString::from("--claude")] {
-                    codex_tools::guard::entrypoint(!args.is_empty())
-                } else {
-                    2
-                },
-            )
+            let first = args.first().and_then(|arg| arg.to_str());
+            Some(match (first, args.len()) {
+                (Some(flag @ ("--completion-stop" | "--claude-stop")), 1) => {
+                    codex_tools::worktree::completion::hook_entrypoint(flag == "--claude-stop")
+                }
+                (None, 0) => agent_guard::hook_entrypoint(Agent::Codex),
+                (Some("--claude"), 1) => agent_guard::hook_entrypoint(Agent::Claude),
+                (Some("--agy"), 1) => agent_guard::hook_entrypoint(Agent::Antigravity),
+                (Some("--git-hook"), _) => agent_guard::git_hook_entrypoint(args[1..].to_vec()),
+                _ => 2,
+            })
         }
         Some("codex-worktree") => Some(codex_tools::worktree::entrypoint(args)),
         Some("codex-delivery") => Some(codex_tools::delivery::entrypoint(args)),

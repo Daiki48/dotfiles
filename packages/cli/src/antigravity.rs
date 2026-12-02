@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -42,6 +43,56 @@ fn link_rules(dotfiles: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Claude Code・Codexと共有する作業規約。
+const SHARED_RULES: &str = ".codex/AGENTS.md";
+const GLOBAL_AGENTS_RULES: &str = ".gemini/AGENTS.md";
+const HOOKS_FILE: &str = ".gemini/config/hooks.json";
+const HOOK_NAME: &str = "dotfiles-agent-guard";
+
+fn hook_entry(home: &Path) -> Value {
+    json!({"PreToolUse": [{
+        "matcher": "run_command",
+        "hooks": [{
+            "type": "command",
+            "command": format!("{} --agy", home.join(crate::git_hooks::GUARD).display()),
+            "timeout": 10,
+        }],
+    }]})
+}
+
+/// global hooks.jsonへ共通のGit/GitHub操作ガードを登録する。他のhookは保持する。
+fn install_hooks(home: &Path) -> Result<()> {
+    if !home.join(crate::git_hooks::GUARD).is_file() {
+        bail!("先にCodexセットアップで共通hookを導入してください。");
+    }
+    let path = home.join(HOOKS_FILE);
+    let mut config = match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() => {
+            bail!("hooks.jsonが通常fileではありません: {}", path.display())
+        }
+        Ok(_) => serde_json::from_str::<Value>(&fs::read_to_string(&path)?)
+            .with_context(|| format!("hooks.jsonを解析できません: {}", path.display()))?,
+        Err(error) if error.kind() == ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error).context("hooks.jsonを確認できません"),
+    };
+    let hooks = config
+        .as_object_mut()
+        .context("hooks.jsonの最上位がobjectではありません")?;
+    let entry = hook_entry(home);
+    if hooks.get(HOOK_NAME) == Some(&entry) {
+        return Ok(());
+    }
+    hooks.insert(HOOK_NAME.to_string(), entry);
+    fs::create_dir_all(path.parent().context("hooks.jsonの親がありません")?)?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(
+        &temporary,
+        format!("{}\n", serde_json::to_string_pretty(&config)?),
+    )?;
+    fs::rename(&temporary, &path).context("hooks.jsonを更新できません")?;
+    Ok(())
+}
+
 pub fn setup() -> Result<()> {
     let version = Command::new("agy").arg("--version").output().context(
         "agyを実行できません。公式手順でAntigravity CLIを導入してください: https://antigravity.google/docs/getting-started?tab=cli",
@@ -52,8 +103,14 @@ pub fn setup() -> Result<()> {
     let dotfiles = std::env::current_dir().context("現在のディレクトリを取得できません")?;
     let home = home::home_dir().context("homeディレクトリを取得できません")?;
     link_rules(&dotfiles, &home)?;
+    crate::git_hooks::link(
+        &dotfiles.join(SHARED_RULES),
+        &home.join(GLOBAL_AGENTS_RULES),
+    )?;
+    install_hooks(&home)?;
+    crate::git_hooks::install(&dotfiles, &home)?;
     println!(
-        "Antigravity CLI {} のグローバルルールを設定しました。",
+        "Antigravity CLI {} のグローバルルール・共通規約・hookを設定しました。",
         String::from_utf8_lossy(&version.stdout).trim()
     );
     println!("新しいagyセッションを開始してください。");
@@ -149,6 +206,30 @@ mod tests {
         fs::remove_file(fixture.dotfiles.join(GLOBAL_RULES)).unwrap();
         assert!(link_rules(&fixture.dotfiles, &fixture.home).is_err());
         assert!(fs::symlink_metadata(fixture.home.join(GLOBAL_RULES)).is_err());
+    }
+
+    #[test]
+    fn hook_registration_keeps_other_hooks_and_is_idempotent() {
+        let fixture = Fixture::new();
+        assert!(install_hooks(&fixture.home).is_err());
+        let guard = fixture.home.join(crate::git_hooks::GUARD);
+        fs::create_dir_all(guard.parent().unwrap()).unwrap();
+        fs::write(&guard, "binary").unwrap();
+
+        let path = fixture.home.join(HOOKS_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"local": {"Stop": []}}"#).unwrap();
+        for _ in 0..2 {
+            install_hooks(&fixture.home).unwrap();
+        }
+        let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["local"], json!({"Stop": []}));
+        assert_eq!(config[HOOK_NAME], hook_entry(&fixture.home));
+        assert_eq!(config[HOOK_NAME]["PreToolUse"][0]["matcher"], "run_command");
+
+        fs::write(&path, "[]").unwrap();
+        assert!(install_hooks(&fixture.home).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
     }
 
     #[test]
