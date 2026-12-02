@@ -74,6 +74,9 @@ enum Commands {
         /// 利用者の終了境界。worker内部のPR作成段階とは別に保存する。
         #[arg(long, default_value = "finish", value_parser = ["pr", "merge", "finish"])]
         stop_after: String,
+        /// workerとして作業するエージェントCLI。新規taskの既定はcodex。
+        #[arg(long, value_enum)]
+        executor: Option<Executor>,
     },
     List,
     Show {
@@ -146,6 +149,9 @@ enum Commands {
         /// 既存のCI起動labelをCodexが選択する。新規labelやdeploy承認には使わない。
         #[arg(long)]
         ci_label: Vec<String>,
+        /// 以降のworkerを別のエージェントCLIへ引き継ぐ。
+        #[arg(long, value_enum)]
+        executor: Option<Executor>,
     },
     /// 次のworker起動を止める。動作中workerは停止要求を受けて回収する。
     Pause {
@@ -209,6 +215,30 @@ struct Event {
     at: u64,
     kind: String,
     detail: String,
+}
+
+/// workerとして作業を実行するエージェントCLI。どれも同じ規約・hook・報告schemaを使う。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Executor {
+    #[default]
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl Executor {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Executor::Codex => "codex",
+            Executor::Claude => "claude",
+            Executor::Antigravity => "antigravity",
+        }
+    }
+}
+
+fn is_default_executor(executor: &Executor) -> bool {
+    *executor == Executor::Codex
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +318,9 @@ struct Task {
     // ack・保持設定とcoordinatorの楽観的更新を照合する。
     #[serde(default)]
     revision: u64,
+    // 旧taskと既定はCodex。既定値は保存しないため、旧binaryも同じtaskを読める。
+    #[serde(default, skip_serializing_if = "is_default_executor")]
+    executor: Executor,
 }
 
 fn default_retention() -> u64 {
@@ -734,6 +767,7 @@ fn submit(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn submit_with_policy(
     context: &Context,
@@ -747,6 +781,39 @@ fn submit_with_policy(
     ci_labels: Vec<String>,
     requested_gate: ci::GateMode,
     stop_after: recovery::Boundary,
+) -> Result<Value> {
+    submit_with_executor(
+        context,
+        id,
+        objective,
+        authorization,
+        branch,
+        dependencies,
+        resources,
+        risk,
+        ci_labels,
+        requested_gate,
+        stop_after,
+        None,
+    )
+}
+
+/// taskを登録する。実行役は作成時に一度だけ保存し、coordinatorが別の実行役で起動しないようにする。
+/// `executor`が`None`なら新規は既定（Codex）、既存taskは保存済みの実行役を保つ。
+#[allow(clippy::too_many_arguments)]
+fn submit_with_executor(
+    context: &Context,
+    id: String,
+    objective: String,
+    authorization: String,
+    branch: Option<String>,
+    dependencies: Vec<String>,
+    resources: Vec<String>,
+    risk: String,
+    ci_labels: Vec<String>,
+    requested_gate: ci::GateMode,
+    stop_after: recovery::Boundary,
+    executor: Option<Executor>,
 ) -> Result<Value> {
     if !valid_id(&id) || !safe_text(&objective, 32 * 1024) {
         return Err("task IDまたは目的が不正です".into());
@@ -777,6 +844,12 @@ fn submit_with_policy(
             && task.authorization == authorization
             && branch.as_ref().is_none_or(|branch| branch == &task.branch)
         {
+            if executor.is_some_and(|executor| executor != task.executor) {
+                return Err(
+                    "同じIDのtaskは別の実行役で登録済みです。変更する場合はresume --executorを使ってください"
+                        .into(),
+                );
+            }
             return Ok(json!({"task_id":id,"existing":true,"phase":task.phase}));
         }
         return Err(
@@ -836,6 +909,7 @@ fn submit_with_policy(
         acknowledged_sequence: 0,
         retention_seconds: default_retention(),
         revision: 0,
+        executor: executor.unwrap_or_default(),
     };
     context.store.save(&task)?;
     Ok(json!({"task_id":id,"existing":false,"phase":task.phase}))
@@ -1487,7 +1561,8 @@ fn register_followups(
             }
         }
         if plan.create {
-            submit_with_policy(
+            // 後続taskは作成時から親と同じ実行役で進める。
+            submit_with_executor(
                 context,
                 plan.id.clone(),
                 plan.objective,
@@ -1499,6 +1574,7 @@ fn register_followups(
                 task.ci_labels.clone(),
                 task.followup_gate(),
                 task.stop_after.clone(),
+                Some(task.executor),
             )?;
         }
         if plan.link_parent {
@@ -2032,6 +2108,7 @@ fn resume_with_options(
     )
 }
 
+#[cfg(test)]
 fn resume_with_ci_labels(
     context: &Context,
     task_id: &str,
@@ -2039,6 +2116,27 @@ fn resume_with_ci_labels(
     gate_mode: Option<String>,
     authorization: Option<String>,
     ci_labels: Vec<String>,
+) -> Result<Value> {
+    resume_with_executor(
+        context,
+        task_id,
+        instruction,
+        gate_mode,
+        authorization,
+        ci_labels,
+        None,
+    )
+}
+
+/// 追加指示でtaskを再開する。実行役の変更も同じlock区間で検証・保存し、途中で失敗したら何も変えない。
+fn resume_with_executor(
+    context: &Context,
+    task_id: &str,
+    instruction: String,
+    gate_mode: Option<String>,
+    authorization: Option<String>,
+    ci_labels: Vec<String>,
+    executor: Option<Executor>,
 ) -> Result<Value> {
     if !safe_text(&instruction, 32 * 1024) {
         return Err("追加指示が不正です".into());
@@ -2142,9 +2240,19 @@ fn resume_with_ci_labels(
             task.resume_phase.clone()
         };
     }
+    if let Some(executor) = executor
+        && executor != task.executor
+    {
+        // worker停止はこの関数の冒頭で同じlock下に確認済み。
+        task.executor = executor;
+        task.event(
+            "executor_changed",
+            &format!("以降のworkerを{}で実行します", executor.name()),
+        );
+    }
     task.event("resumed", "追加指示を保存しました");
     context.store.save(&task)?;
-    Ok(json!({"task_id":task_id,"phase":task.phase}))
+    Ok(json!({"task_id":task_id,"phase":task.phase,"executor":task.executor.name()}))
 }
 
 fn ready(context: &Context, task: &Task, tasks: &[Task]) -> Result<bool> {
@@ -2810,6 +2918,7 @@ fn execute(cli: Cli) -> Result<Value> {
             ci_label,
             gate_mode,
             stop_after,
+            executor,
         } => {
             let requested_gate = match gate_mode.as_str() {
                 "github-free-private" => ci::GateMode::GithubFreePrivate,
@@ -2836,7 +2945,7 @@ fn execute(cli: Cli) -> Result<Value> {
             } else {
                 None
             };
-            let result = submit_with_policy(
+            let result = submit_with_executor(
                 &context,
                 task_id.clone(),
                 objective.clone(),
@@ -2848,6 +2957,7 @@ fn execute(cli: Cli) -> Result<Value> {
                 ci_label,
                 requested_gate,
                 stop_after,
+                executor,
             )?;
             if let Some((pr, path, head)) = resumed {
                 let _lock = context.store.lock()?;
@@ -2972,13 +3082,15 @@ fn execute(cli: Cli) -> Result<Value> {
             gate_mode,
             authorization,
             ci_label,
-        } => resume_with_ci_labels(
+            executor,
+        } => resume_with_executor(
             &context,
             &task_id,
             instruction,
             gate_mode,
             authorization,
             ci_label,
+            executor,
         ),
         Commands::Reconcile | Commands::Run { .. } => {
             worker::preflight(&context)?;
@@ -3273,6 +3385,81 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.home);
         }
+    }
+
+    #[test]
+    fn executor_is_assigned_once_and_old_tasks_default_to_codex() {
+        let fixture = Fixture::new();
+        let context = &fixture.0;
+        let submit = |executor: Option<Executor>| {
+            submit_with_executor(
+                context,
+                "task-agent".into(),
+                "目的".into(),
+                "目的".into(),
+                None,
+                vec![],
+                vec![],
+                "low".into(),
+                vec![],
+                ci::GateMode::Strict,
+                recovery::Boundary::Finish,
+                executor,
+            )
+        };
+        // 実行役は作成時に保存され、別の実行役で起動される間がない。
+        assert_eq!(submit(Some(Executor::Claude)).unwrap()["existing"], false);
+        assert_eq!(
+            context.load("task-agent").unwrap().executor,
+            Executor::Claude
+        );
+        // 再登録で実行役を省略すれば保存済みを保ち、違う実行役は変更前に拒否する。
+        assert_eq!(submit(None).unwrap()["existing"], true);
+        assert!(submit(Some(Executor::Antigravity)).is_err());
+        assert_eq!(submit(Some(Executor::Claude)).unwrap()["existing"], true);
+        let task = context.load("task-agent").unwrap();
+        assert_eq!(task.executor, Executor::Claude);
+
+        // resumeでの切替は、worker稼働中や再開の失敗では反映しない。
+        let resume = |gate: Option<&str>| {
+            resume_with_executor(
+                context,
+                "task-agent",
+                "Antigravityで続ける".into(),
+                gate.map(str::to_string),
+                None,
+                vec![],
+                Some(Executor::Antigravity),
+            )
+        };
+        let lease = Lock::try_acquire(&context.store.lease_path("task-agent").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(resume(None).is_err());
+        drop(lease);
+        assert!(resume(Some("unknown-gate")).is_err());
+        assert_eq!(
+            context.load("task-agent").unwrap().executor,
+            Executor::Claude
+        );
+        assert_eq!(resume(None).unwrap()["executor"], "antigravity");
+        assert_eq!(
+            context.load("task-agent").unwrap().executor,
+            Executor::Antigravity
+        );
+
+        // 既定のCodexは保存せず、実行役を持たない旧taskはCodexとして読む。
+        let mut value = serde_json::to_value(&task).unwrap();
+        assert_eq!(value["executor"], "claude");
+        value.as_object_mut().unwrap().remove("executor");
+        let old: Task = serde_json::from_value(value).unwrap();
+        assert_eq!(old.executor, Executor::Codex);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("executor")
+                .is_none()
+        );
     }
 
     fn pause_task(fixture: &Fixture, id: &str) -> Task {

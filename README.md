@@ -113,6 +113,8 @@ for creation, recovery and cleanup, but each tool's own worktree support works t
 複数Issueの並列開発には[`codex-task`](docs/codex-tasks.ja.md)を使えます。FedoraとWSL2 Ubuntuの各hostで
 taskを保持し、共通Rust処理がworker・CI待機・統合順序を管理します。`parallel-development` Skillが
 自然な依頼を登録・起動・状況確認へつなぎます。OSタイマーは不要で、OS停止後の自動起動adapterは任意です。
+workerの実行役はtaskごとに`--executor codex|claude|antigravity`で選べ（既定は`codex`）、どのエージェントの
+sessionからでも登録・再開できます。
 
 `cargo run -- clean-disk` scans the configured development roots and the managed Codex worktree
 root once. Old inactive rebuildable Rust caches are removed automatically, expired trash requires `y/N`, and

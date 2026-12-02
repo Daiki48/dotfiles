@@ -17,8 +17,9 @@ Fedora上のproductはFedora、WSL2内のproductはWSL2で実行します。SSH�
 ## 導入と会話からの利用
 
 dotfilesで`cargo run -- codex`を実行すると、既存helperと同じ検証・更新契約で`codex-task`を導入します。
-Codex CLI、Git、GitHub CLI、Rust toolchainは既存の導入を使います。新規Codexセッションで
-`parallel-development` Skillが複数Issueの依頼・別taskの追加・再開をCLIへ変換します。
+Codex CLI、Git、GitHub CLI、Rust toolchainは既存の導入を使います。Codex・Claude Code・
+Antigravityの新規セッションで、`parallel-development` Skill（`~/.agents/skills/parallel-development/SKILL.md`）が
+複数Issueの依頼・別taskの追加・再開をCLIへ変換します。
 通常の単発実装は従来の`execute-plan`を使います。
 
 ```sh
@@ -31,6 +32,38 @@ codex-task show --task-id issue-123 --json
 codex-task events --task-id issue-123 --json
 codex-task ack --task-id issue-123 --through 42
 ```
+
+### workerの実行役
+
+taskごとに、workerとして作業するエージェントCLIを`--executor codex|claude|antigravity`で選べます。
+既定は`codex`です。Codex・Claude Code・Antigravityのどのsessionから登録してもよく、登録した側と
+実行役が違ってもかまいません。後続taskは親と同じ実行役を引き継ぎます。
+
+```sh
+codex-task submit --task-id issue-125 --objective 'Issue #125の受入条件まで実装する' --executor claude
+codex-task resume --task-id issue-125 --instruction 'Antigravityで続ける' --executor antigravity
+```
+
+- `codex`: 従来どおり`codex exec`を、`codex-autonomous`・auto-review・共通hookの設定で起動します。
+- `claude`: `claude -p --permission-mode auto`を構造化出力（`--json-schema`）で起動します。
+  `~/.claude/settings.json`に共通hookが登録されていることを起動前に確認します。
+- `antigravity`: `agy`を構造化出力（`--json-schema`）で起動します。`~/.gemini/config/hooks.json`に
+  共通hookが登録されていることを起動前に確認します。
+
+どの実行役も同じ報告schema・task worktree・停止要求・子process回収を使います。レビューと診断の段階は
+読み取り専用で起動します（Codexはsandboxを`read-only`、Claude Codeは編集toolを無効化、Antigravityは
+`--sandbox`）。Codex以外の読み取り専用はOS sandboxより弱いため、Git/GitHubの書込みは共通hookで止め、
+reviewでは起動前後のHEADと作業treeを比較して、変化があればreviewを失敗として診断へ戻します。
+診断は親checkoutで動くため比較せず、promptの指示に依存します。
+
+- 実行役は登録時に保存し、既存taskの再登録で`--executor`を省略すると保存済みの実行役を保ちます。
+  違う実行役を指定した再登録は、taskを変更せずに拒否します。
+- 実行役の変更は`resume --executor`だけで行い、workerの停止を同じlock下で確認してから、追加指示と一緒に保存します。
+- 起動前に、各CLIの設定でshell tool（Claude Codeは`^Bash$`、Antigravityは`run_command`）を対象にした
+  共通hookが登録されていることを確認します。未登録・別path・全hook無効化（`disableAllHooks`）なら起動しません。
+- coordinator（`start`・`run`・`reconcile`）は、どの実行役のtaskでもCodex CLIと既存のCodex設定を前提に動きます。
+- 実行役を保存したtaskは、この機能より前のhelperでは読めません。helperを戻す場合は、Codex以外のtaskを先に完了させてください。
+- `execution.json`のsession IDは診断用の参照で、Claude Codeでは保存しないsessionのため再開には使えません。
 
 親が作業を分割するときは、`--authorization '利用者の元の目的・明示境界'`を別に保存します。
 `--objective`は今回の部分作業です。通常はfinishまで進み、利用者が明示した場合だけ
