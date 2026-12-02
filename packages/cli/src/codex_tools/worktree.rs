@@ -3145,21 +3145,24 @@ mod tests {
         }
     }
 
-    pub(super) fn run_git(cwd: &Path, args: &[&str]) {
-        let status = Command::new("git")
+    /// fixture用のgit。開発者のglobal hook（保護branchへのpush拒否など）やsystem設定を読まず、
+    /// global設定の無いCIと同じ条件で実行する。
+    pub(super) fn test_git(cwd: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
             .current_dir(cwd)
-            .args(args)
-            .status()
-            .expect("test git");
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    }
+
+    pub(super) fn run_git(cwd: &Path, args: &[&str]) {
+        let status = test_git(cwd).args(args).status().expect("test git");
         assert!(status.success(), "git {:?} failed", args);
     }
 
     fn run_git_output(cwd: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .expect("test git output");
+        let output = test_git(cwd).args(args).output().expect("test git output");
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
