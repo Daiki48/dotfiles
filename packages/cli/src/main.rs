@@ -107,6 +107,7 @@ where
                 (None, 0) => agent_guard::hook_entrypoint(Agent::Codex),
                 (Some("--claude"), 1) => agent_guard::hook_entrypoint(Agent::Claude),
                 (Some("--agy"), 1) => agent_guard::hook_entrypoint(Agent::Antigravity),
+                (Some("--claude-language"), 1) => codex_tools::reply_language::hook_entrypoint(),
                 (Some("--git-hook"), _) => agent_guard::git_hook_entrypoint(args[1..].to_vec()),
                 _ => 2,
             })

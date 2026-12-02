@@ -64,7 +64,7 @@ cargo run -- [--distro <ubuntu|fedora>] <command> [command options]
 | `zellij` | Install Zellij. Ubuntu: `cargo install zellij`. Fedora: `dnf install zellij`. Symlinks `~/.config/zellij`. | yes |
 | `tmux` | Install tmux via apt/dnf, clone [TPM](https://github.com/tmux-plugins/tpm) (Tmux Plugin Manager) into `~/.config/tmux/plugins/tpm`, and symlink `~/.config/tmux/tmux.conf`. After setup, press `Ctrl+g` then `I` (capital i) inside tmux to install plugins. | yes |
 | `mise [TOOL@VERSION]...` | Install mise from its recommended apt/dnf repository. Optional tool arguments are installed and recorded in the global mise config; with no arguments, only mise itself is installed. Shell activation is provided by the managed `.zshrc`. | yes |
-| `claude` | Run after `codex` to reuse the installed helpers and shared instructions. Installs Claude Code when needed, links skills and agents, merges the instruction, attribution, hook, `api.github.com` deny rule and auto mode trust entries into existing personal settings, and installs the shared Git global hooks. | no |
+| `claude` | Run after `codex` to reuse the installed helpers and shared instructions. Installs Claude Code when needed, links skills and agents, merges the instruction, attribution, hooks (guard, completion and Japanese reply), `api.github.com` deny rule and auto mode trust entries into existing personal settings, and installs the shared Git global hooks. | no |
 | `codex` | Require a trusted Codex CLI at `~/.local/bin/codex`, symlink shared instructions, safety rules, Skills, and the generic disk-cleanup policy, then release-build and atomically install the Rust Git/GitHub hook plus `codex-worktree`, `codex-delivery`, `codex-task`, `codex-discussions`, and `runner-storage-cleanup` multi-call helpers. The setup preflights every managed destination before mutation and idempotently migrates local Codex config; it never executes `codex`, `cargo`, or `npm` from `PATH`. Machine-local trust and TUI settings are preserved. | no |
 | `clean-disk [--dry-run]` | Inspect configured development roots, remove old inactive rebuildable Rust caches, ask `y/N` before deleting expired trash, and invoke explicitly registered project-owned runner cleanup adapters. Active or technically unverified paths are never overrideable. | no |
 | `antigravity` | Run after `codex`. Require an installed Antigravity CLI (`agy`), symlink `~/.gemini/GEMINI.md` and the shared `~/.gemini/AGENTS.md`, register the shared guard in `~/.gemini/config/hooks.json` (other hooks are kept), and install the shared Git global hooks. Refuse conflicting destinations. Run from the normal dotfiles checkout after merging. | no |
@@ -99,6 +99,13 @@ that bypass the hooks are outside their reach. Every standard client-side hook n
 `reference-transaction` and `post-index-change` are not forwarded because they run on every ref or
 index update. Repositories that set their own `core.hooksPath` (for example husky) are covered only
 by the agent hooks.
+
+Claude Code also gets `block-git-write --claude-language` for its Japanese replies. Long sessions
+tended to switch to English after context compaction, because the summary is written in English.
+The hook asks the compaction summary (`PreCompact`) to keep the language rule, re-adds the rule
+right after compaction (`SessionStart` with the `compact` matcher), and sends a final reply back once
+for a Japanese rewrite when its prose, outside code and URLs, is mostly English (`Stop`). Progress
+messages in the middle of a turn are not checked.
 
 Git and GitHub write operations seen by the agent hooks are appended to
 `~/.local/state/agent-ops/operations.log` (mode 0600, rotated at 10 MiB to `operations.log.1`) with

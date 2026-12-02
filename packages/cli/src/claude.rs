@@ -76,15 +76,17 @@ fn merge_settings(current: &mut Value, template: &Value) -> Result<()> {
         object(node)?.insert(key.to_string(), source[key].clone());
     }
     let hooks = object(current)?.entry("hooks").or_insert_with(|| json!({}));
-    for event in ["PreToolUse", "Stop"] {
+    // 共通guardと日本語の返答を保つhookを配る。PostToolUseはこのrepository専用。
+    for event in ["PreToolUse", "Stop", "SessionStart", "PreCompact"] {
         let list = object(hooks)?
             .entry(event)
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .context("Claude Code の hooks には配列が必要です")?;
-        let hook = &template["hooks"][event][0];
-        if !list.contains(hook) {
-            list.push(hook.clone());
+        for hook in template["hooks"][event].as_array().into_iter().flatten() {
+            if !list.contains(hook) {
+                list.push(hook.clone());
+            }
         }
     }
     // GitHub操作をghへ揃える拒否ruleと、auto modeの信頼範囲は不足分だけ追加する。
@@ -263,6 +265,17 @@ mod tests {
         assert_eq!(result["attribution"], json!({"commit":"","pr":""}));
         assert_eq!(result["language"], "japanese");
         assert_eq!(result["autoMode"], template["autoMode"]);
+        // 日本語の返答を保つhookも、Stopの既存guardと並べて配る。
+        for event in ["Stop", "SessionStart", "PreCompact"] {
+            assert_eq!(result["hooks"][event], template["hooks"][event], "{event}");
+        }
+        assert!(
+            result["hooks"]["Stop"]
+                .to_string()
+                .contains("--claude-language")
+        );
+        assert_eq!(result["hooks"]["SessionStart"][0]["matcher"], "compact");
+        assert!(result["hooks"].get("PostToolUse").is_none());
     }
 
     #[test]
