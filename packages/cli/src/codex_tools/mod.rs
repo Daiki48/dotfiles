@@ -7,6 +7,7 @@ pub(crate) mod gasostudy;
 // 未使用になった判定は重いdelivery手続きの簡素化（Issue #138の段階3）で撤去する。
 pub(crate) mod guard;
 pub(crate) mod process;
+pub(crate) mod reply_language;
 #[cfg(test)]
 mod ruleset;
 pub(crate) mod runner_storage;

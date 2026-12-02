@@ -86,6 +86,20 @@
     "Stop": [
       {
         "hooks": [{ "type": "command", "command": "\"$HOME/.codex/hooks/block-git-write\" --claude-stop" }]
+      },
+      {
+        "hooks": [{ "type": "command", "command": "\"$HOME/.codex/hooks/block-git-write\" --claude-language || true" }]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [{ "type": "command", "command": "\"$HOME/.codex/hooks/block-git-write\" --claude-language || true" }]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [{ "type": "command", "command": "\"$HOME/.codex/hooks/block-git-write\" --claude-language || true" }]
       }
     ],
     "PostToolUse": [
