@@ -897,6 +897,7 @@ fn close_unmerged_with(
     closed: ClosedUnmerged,
     verify: impl FnOnce(&Task) -> Result<()>,
     matches_head: impl Fn(&Path, &str, &str) -> Result<bool>,
+    release_lane: impl FnOnce(&Task, &ClosedUnmerged) -> Result<bool>,
 ) -> Result<Value> {
     if !valid_id(task_id) || !valid_closed_unmerged(closed.pr, &closed.head, &closed.reason) {
         return Err("task ID・PR・固定head・終了理由を確認してください".into());
@@ -932,6 +933,9 @@ fn close_unmerged_with(
     if !matches_head(workspace, &task.branch, &closed.head)? {
         return Err("PR照合中にworktreeが変化しました".into());
     }
+    // GitHubでclosedかつ未mergeと照合済みのPRだけ、番号・headが一致する納品予約を解放する。
+    // 記録済みのtaskで再実行した場合も、残った予約を解放できる。
+    let lane_released = release_lane(&task, &closed)?;
     let recorded = task.closed_unmerged.as_ref() != Some(&closed);
     if recorded {
         task.closed_unmerged = Some(closed);
@@ -940,11 +944,23 @@ fn close_unmerged_with(
             "closed_unmerged",
             "未mergeで閉じたPRの採否を記録しました。worktreeは保持しました",
         );
+    }
+    if lane_released {
+        task.event(
+            "delivery_lane_released",
+            "未mergeで閉じたPRの納品予約を解放しました",
+        );
+    }
+    if recorded || lane_released {
         context.store.save(&task)?;
     }
-    Ok(
-        json!({"task_id": task_id, "phase": task.phase, "disposition": "closed-unmerged", "recorded": recorded}),
-    )
+    Ok(json!({
+        "task_id": task_id,
+        "phase": task.phase,
+        "disposition": "closed-unmerged",
+        "recorded": recorded,
+        "lane_released": lane_released,
+    }))
 }
 
 fn apply_report_with(
@@ -2927,6 +2943,14 @@ fn execute(cli: Cli) -> Result<Value> {
                 worktree::matches_closed_worktree(&context.repository, &task_id, path, branch, head)
                     .map_err(|e| e.to_string())
             },
+            |task, closed| {
+                super::delivery::release_closed_unmerged_lane(
+                    &context.github,
+                    &task.id,
+                    closed.pr,
+                    &closed.head,
+                )
+            },
         ),
         Commands::Pause { task_id } => {
             let _lock = context.store.lock()?;
@@ -3288,10 +3312,21 @@ mod tests {
             reason: "代替変更で解決済み".into(),
         };
         let context = &fixture.0;
+        let released = std::cell::Cell::new(0);
         let record = |verify: fn(&Task) -> Result<()>| {
-            close_unmerged_with(context, &task.id, closed.clone(), verify, |_, _, _| {
-                Ok(true)
-            })
+            close_unmerged_with(
+                context,
+                &task.id,
+                closed.clone(),
+                verify,
+                |_, _, _| Ok(true),
+                |released_task, released_pr| {
+                    assert_eq!(released_task.id, task.id);
+                    assert_eq!(released_pr, &closed);
+                    released.set(released.get() + 1);
+                    Ok(released.get() == 1)
+                },
+            )
         };
         assert!(record(|_| Err("APIで確認できません".into())).is_err());
         assert!(context.load(&task.id).unwrap().closed_unmerged.is_none());
@@ -3300,8 +3335,16 @@ mod tests {
             .unwrap();
         assert!(record(|_| panic!("worker実行中はGitHubを呼び出さない")).is_err());
         drop(_lease);
-        assert_eq!(record(|_| Ok(())).unwrap()["recorded"], true);
-        assert_eq!(record(|_| Ok(())).unwrap()["recorded"], false);
+        // GitHub照合に失敗した段階では予約を解放しない。
+        assert_eq!(released.get(), 0);
+        let first = record(|_| Ok(())).unwrap();
+        assert_eq!(first["recorded"], true);
+        assert_eq!(first["lane_released"], true);
+        // 記録済みでも再実行で予約の解放を試みる。
+        let second = record(|_| Ok(())).unwrap();
+        assert_eq!(second["recorded"], false);
+        assert_eq!(second["lane_released"], false);
+        assert_eq!(released.get(), 2);
         let saved = context.load(&task.id).unwrap();
         assert_eq!(saved.closed_unmerged.as_ref(), Some(&closed));
         assert_eq!(saved.phase, Phase::Paused);

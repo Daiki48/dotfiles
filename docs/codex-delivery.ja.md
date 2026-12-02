@@ -254,6 +254,14 @@ coordinatorはコードレビュー成功後、認可前に正規receiptを保�
 
 repository単位の納品予約は`worktrees/.delivery-lane/repository-<repo_key>/state.json`へprivateに保存し、同一repositoryのCI起動・merge・main同期・cleanupを排他します。予約は`finish`で解放し、検証済みの同一repositoryのmain修復taskだけは一時的に親の予約を引き継げます。
 
+予約を持つPRをmergeせずに閉じた場合は、`codex-task close-unmerged`で予約を解放します。後続PRの`authorize-ci`が「同じrepositoryの先行PRの納品完了を待っています」で止まっていても、状態fileは手で編集しません。
+
+```console
+codex-task close-unmerged --task-id <TASK_ID> --pr <PR> --head <HEAD_SHA> --reason '<未mergeで閉じた理由>'
+```
+
+GitHub上でそのPRがclosedかつ未mergeで、PR番号・task・headが予約の記録と一致するときだけ解放します。openやmerge済みのPR、別headの予約、他のtaskの予約は変更しません。予約がownerならownerを外し（修復taskの親が保留されていればそれを戻し）、保留中の親なら一覧から外します。結果の`lane_released`が`true`なら解放済みで、後続PRの`authorize-ci`を再実行できます。記録済みのtaskでも同じcommandを再実行すれば解放できます。
+
 repository別の記録がまだない場合は、旧`worktrees/.delivery-lane/state.json`から同じrepositoryの所有者を引き継ぎます。更新はrepository別の記録に保存し、旧共有ファイルは保持します。別repositoryのCI、納品、修復は独立して進みます。手動の`capacity.json`設定、CI容量照会、hosted exemption、repository間の予約移譲は廃止しました。
 
 `local-validation`と`emergency-ci`は各々の正規証拠条件に従います。live workflow policy、固定head/base、review receipt、Actions check、merge後の実mergeとmain到達の検証を維持します。既存CI labelを別PRが持っている場合はrepository内で同labelの競合を再確認し、PR-wide labelが固定SHAの実行認可を保証しない点も引き続き確認します。

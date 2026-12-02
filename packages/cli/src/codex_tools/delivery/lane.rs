@@ -112,6 +112,31 @@ fn release_state(state: &mut State, repository: &str, task: &str, pr: u64) -> Re
     Ok(())
 }
 
+/// 未mergeで閉じたPRの予約を外す。PR番号・task・固定headが記録と一致するものだけを対象にし、
+/// ownerなら保留中の修復元へ戻し、保留中なら一覧から外す。外したかどうかを返す。
+fn release_closed_state(
+    state: &mut State,
+    repository: &str,
+    task: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    validate(state)?;
+    let matches = |scope: &Scope| {
+        scope.repository.eq_ignore_ascii_case(repository)
+            && scope.task == task
+            && scope.pr == pr
+            && scope.head == head
+    };
+    if state.owner.as_ref().is_some_and(matches) {
+        state.owner = state.suspended.pop();
+        return Ok(true);
+    }
+    let before = state.suspended.len();
+    state.suspended.retain(|scope| !matches(scope));
+    Ok(state.suspended.len() != before)
+}
+
 fn root() -> Result<PathBuf> {
     root_at(&codex_home()?)
 }
@@ -254,6 +279,29 @@ fn release_at(root: &Path, repository: &str, task: &str, pr: u64) -> Result<()> 
         save_repository(root, repository, &state)?;
     }
     Ok(())
+}
+
+/// GitHubでclosedかつ未mergeと確認済みのPRについて、予約を解放する。
+/// 呼び出し側がPRの状態とheadを照合してから使う。
+pub(super) fn release_closed(repository: &str, task: &str, pr: u64, head: &str) -> Result<bool> {
+    release_closed_at(&root()?, repository, task, pr, head)
+}
+
+fn release_closed_at(
+    root: &Path,
+    repository: &str,
+    task: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    let _lock =
+        super::super::task::store::Lock::acquire_short(&root.join("state.lock")).map_err(error)?;
+    let mut state = repository_state(root, repository)?;
+    let released = release_closed_state(&mut state, repository, task, pr, head)?;
+    if released {
+        save_repository(root, repository, &state)?;
+    }
+    Ok(released)
 }
 
 pub(super) fn admission_available(
@@ -471,6 +519,68 @@ mod tests {
             .to_string();
         assert_eq!(error, BUSY);
         assert!(!error.contains("product"));
+    }
+
+    #[test]
+    fn closed_unmerged_pr_releases_only_its_matching_reservation() {
+        let (home, root) = fixture();
+        let closed = scope("task-closed", 1);
+        admit_at(&root, closed.clone(), None).unwrap();
+        let next = scope("task-next", 2);
+        assert!(!admission_available(&home, &next, None).unwrap());
+
+        // 番号・task・headのどれかが記録と違えば解放しない。
+        let other_head = "c".repeat(40);
+        for (task, pr, head) in [
+            ("task-closed", 1, other_head.as_str()),
+            ("task-closed", 9, closed.head.as_str()),
+            ("task-other", 1, closed.head.as_str()),
+        ] {
+            assert!(!release_closed_at(&root, &closed.repository, task, pr, head).unwrap());
+            assert!(!admission_available(&home, &next, None).unwrap());
+        }
+
+        assert!(
+            release_closed_at(&root, "Example/Product", "task-closed", 1, &closed.head).unwrap()
+        );
+        assert!(
+            repository_state(&root, &closed.repository)
+                .unwrap()
+                .owner
+                .is_none()
+        );
+        assert!(admission_available(&home, &next, None).unwrap());
+        admit_at(&root, next.clone(), None).unwrap();
+        // 再実行しても後続の予約は変えない。
+        assert!(
+            !release_closed_at(&root, &closed.repository, "task-closed", 1, &closed.head).unwrap()
+        );
+        assert_eq!(
+            repository_state(&root, &next.repository).unwrap().owner,
+            Some(next)
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn closed_repair_parent_is_not_restored_after_the_repair() {
+        let mut state = State::default();
+        let parent = scope("task-parent", 1);
+        claim_state(&mut state, parent.clone(), None).unwrap();
+        claim_state(&mut state, scope("task-repair", 2), Some("task-parent")).unwrap();
+        assert!(
+            release_closed_state(
+                &mut state,
+                "example/product",
+                "task-parent",
+                1,
+                &parent.head
+            )
+            .unwrap()
+        );
+        assert_eq!(state.owner.as_ref().unwrap().task, "task-repair");
+        release_state(&mut state, "example/product", "task-repair", 2).unwrap();
+        assert!(state.owner.is_none());
     }
 
     #[test]

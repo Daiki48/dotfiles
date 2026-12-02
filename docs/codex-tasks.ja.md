@@ -57,6 +57,12 @@ GitHub の状態は記録時に確認し、Stop hook はローカルの記録と
 task は paused のままで、worktree、branch、成果物、delivery 記録を保持します。依存 task の
 完了条件は満たしません。明示的に `resume` するとこの記録は失効します。
 
+そのPRがrepository単位の納品予約を持っていた場合は、GitHubでclosedかつ未mergeと照合できた後に、
+PR番号・task・headが予約の記録と一致する予約だけを解放します（結果の`lane_released`）。
+openやmerge済みのPRでは照合の段階で拒否し、予約は変更しません。記録済みのtaskで再実行しても、
+残っている予約を解放できます。解放後は同じrepositoryの後続PRで`codex-delivery authorize-ci`を
+再実行してください。状態fileを手で編集する必要はありません。
+
 既存方針でFree/private経路が明示されているrepositoryは、受付時に
 `--gate-mode github-free-private`を付けます。risk下限はhighです。Rules APIの403から推測せず、
 live private repository policy、同repositoryのPR、固定headと実mergeのActions・statusを確認します。
