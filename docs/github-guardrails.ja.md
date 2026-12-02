@@ -60,8 +60,7 @@ gh pr create --draft --repo example/project --base main --head feat/example --ti
 ## Discussions専用helper
 
 `codex-discussions`はcurrent originのGitHub repositoryだけを対象に、固定GraphQL query/mutationを
-実行します。hookは正規形の引数とoriginを検査し、hookと同じ実体のinstalled binaryへ解決します。
-helper自身もoriginを確認し、認証情報だけをprivate snapshotへ固定してsystem `gh`を実行します。
+実行します。helperは正規形の引数とoriginを確認し、認証情報だけをprivate snapshotへ固定してsystem `gh`を実行します。
 `HOME`と`XDG_STATE_HOME`もprivate snapshotへ固定し、GitHub CLIが生成する
 `gh/device-id`を作業directoryへ書き込みません。終了時に回収し、中断時の期限切れsnapshotも
 既知のfile名・所有者・mode・link数を検証してから回収します。

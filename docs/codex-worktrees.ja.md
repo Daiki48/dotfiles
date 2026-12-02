@@ -97,16 +97,16 @@ timestampベースの `task-...` IDが生成されます。branchを省略する
 IDにしてください。branchは `feat/`、`fix/`、`docs/` などの許可された作業用prefixを
 使い、保護branchや既存branchを指定しないでください。
 
-コマンドは作成したworktreeの絶対pathを標準出力へ返します。安全hookは`create`をshellの
-command substitutionやchain内で実行することを拒否するため、helperは必ず単独で実行し、
-返されたpathを次の操作の`workdir`として明示して実装、testを行います。Codex hookの`cwd`はsession開始directoryを示すため、Git書き込みでは`git -C <返された絶対path> ...`として対象worktreeもcommand内で明示します。launcher環境に`SSH_ASKPASS`がある場合は、外部command実行の境界を明確にするため`env -u SSH_ASKPASS git -C ...`の正規形で実Gitから除去します。
+コマンドは作成したworktreeの絶対pathを標準出力へ返します。返されたpathを次の操作の作業directoryとして
+明示して実装、testを行います。sessionの開始directoryと異なる場合は、`git -C <返された絶対path> ...`のように
+対象worktreeをcommand内で明示すると取り違えを防げます。
 
 privateなGitHub HTTPS originでは、`codex-worktree`が既存のGit credential設定とtoken環境変数を隔離し、
 owner-onlyの一時GH設定と固定したsystem `gh auth git-credential`だけで認証します。tokenをURL、引数、manifest、
 logへ展開しません。SSH origin、GitHub以外のHTTPS origin、不正形式やcredentialを含むURLにはこのhelperを
 追加せず、従来どおりfail-closedにします。
 
-Draft PR作成時は`--head`を必ず明示します。guardはそのbranchを所有する登録済みworktreeを解決し、同一repository、clean、push済みHEADであることを確認してから`gh pr create --draft`を許可します。
+PR作成時は`--head`で作業branchを明示し、push済みのHEADであることを確認してから`gh pr create`を実行します。
 
 ```sh
 codex-worktree create --issue 22

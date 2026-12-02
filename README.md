@@ -158,7 +158,7 @@ repository identity and fixed-head checks.
 
 The explicit, single-delivery `--gate-mode emergency-ci` records a user-approved CI infrastructure exception,
 fixed head/base, local tests/build, independent review, and exact waived CI identities/states. It preserves normal
-defaults and GitHub protections. See the [emergency delivery guide](docs/codex-delivery.ja.md#ci基盤障害時の一回限りの緊急承認).
+defaults and GitHub protections. See the [emergency delivery guide](docs/codex-delivery.ja.md#ci基盤障害時の継続委任).
 
 When neither the live PR base nor the fixed head contains `.github/workflows/*.yml|*.yaml`,
 `--gate-mode local-validation` uses the fixed-head local format, lint, type, test, and build evidence

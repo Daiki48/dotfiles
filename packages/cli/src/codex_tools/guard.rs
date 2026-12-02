@@ -784,11 +784,6 @@ fn sync_body_snapshot_directory(path: &Path) -> Result<(), String> {
         .map_err(|_| "body-file snapshot directoryをdurableに保存できません".to_string())
 }
 
-#[cfg(not(unix))]
-fn snapshot_body_file(_path: &str, label: &str) -> Result<PathBuf, String> {
-    Err(format!("{label} fileを安全にsnapshot化できません"))
-}
-
 #[cfg(unix)]
 fn trusted_helper_ancestor_owner(uid: u32) -> bool {
     uid == 0
