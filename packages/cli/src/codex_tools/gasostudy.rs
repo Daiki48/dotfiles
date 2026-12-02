@@ -727,18 +727,6 @@ mod linux {
     }
 }
 
-pub(crate) fn preflight(args: &[String]) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::preflight(args).map(|_| ())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = args;
-        Err("Linux専用入口です".into())
-    }
-}
-
 pub(crate) fn entrypoint<I: IntoIterator<Item = OsString>>(args: I) -> i32 {
     let result = args
         .into_iter()

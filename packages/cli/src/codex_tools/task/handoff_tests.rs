@@ -53,27 +53,11 @@ fn docs_and_fix_branches_persist_and_remain_idempotent_per_task_id() {
     }
 }
 
-fn submit_args(id: &str, branch: &str) -> Vec<String> {
-    vec![
-        "submit".into(),
-        "--task-id".into(),
-        id.into(),
-        "--objective".into(),
-        "handoff".into(),
-        "--branch".into(),
-        branch.into(),
-    ]
-}
-
 #[test]
-fn invocation_and_task_state_share_the_safe_branch_policy() {
+fn task_state_rejects_unsafe_branches() {
     let fixture = Fixture::new();
     fixture.submit("task-safe");
     let valid_task = fixture.0.load("task-safe").unwrap();
-    for branch in ["docs/guide-update", "fix/managed-ci"] {
-        assert_eq!(invocation_reason(&submit_args("task-safe", branch)), None);
-    }
-
     for branch in [
         "main",
         "master",
@@ -81,10 +65,6 @@ fn invocation_and_task_state_share_the_safe_branch_policy() {
         "docs/../escape",
         "fix/new\nline",
     ] {
-        assert!(
-            invocation_reason(&submit_args("task-safe", branch)).is_some(),
-            "{branch:?}"
-        );
         let mut invalid_task = valid_task.clone();
         invalid_task.branch = branch.into();
         assert!(invalid_task.validate().is_err(), "{branch:?}");

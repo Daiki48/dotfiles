@@ -766,10 +766,6 @@ pub(crate) fn release_closed_unmerged_lane(
         .map_err(|cause| cause.to_string())
 }
 
-pub(crate) fn actions_artifacts_invocation_reason(args: &[String]) -> Option<String> {
-    actions_artifacts::invocation_reason(args)
-}
-
 fn admit_delivery(root: &Path, receipt: &Value, base: &str, labels: &[String]) -> Result<()> {
     let task = str_value(receipt, "task_id")?;
     let parent = super::task::delivery_repair_parent(root, &task).map_err(error)?;
@@ -5704,12 +5700,6 @@ fn parse_ci_authorization(args: &[String]) -> Result<CiAuthorization> {
     })
 }
 
-pub(crate) fn ci_authorization_invocation_reason(args: &[String]) -> Option<String> {
-    parse_ci_authorization(args)
-        .err()
-        .map(|cause| cause.to_string())
-}
-
 fn authorize_ci(root: &Path, args: &CiAuthorization) -> Result<Value> {
     let repository = repository(root)?;
     let _lock = task_lock(&repository, &args.task)?;
@@ -6045,16 +6035,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliArgs> {
             emergency_request,
             replace_receipt,
         })
-    }
-}
-
-pub(crate) fn manual_merge_invocation_reason(args: &[String]) -> Option<String> {
-    if parse_args(args.iter().map(OsString::from))
-        .is_ok_and(|args| args.manual_merge_request.is_some())
-    {
-        None
-    } else {
-        Some("手動merge回収はapprove-review --recover-mergedと固定対象、絶対pathの承認だけを指定してください".into())
     }
 }
 

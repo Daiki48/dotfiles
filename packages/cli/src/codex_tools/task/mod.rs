@@ -3264,73 +3264,6 @@ fn print_human(value: &Value) {
     }
 }
 
-pub(crate) fn invocation_reason(args: &[String]) -> Option<String> {
-    let parsed =
-        Cli::try_parse_from(std::iter::once("codex-task".to_string()).chain(args.iter().cloned()));
-    let cli = match parsed {
-        Ok(cli) => cli,
-        Err(error)
-            if error.exit_code() == 0
-                && matches!(args, [flag] if flag == "--help" || flag == "--version") =>
-        {
-            return None;
-        }
-        Err(_) => return Some("codex-taskの引数を正規形で指定してください".into()),
-    };
-    match cli.command {
-        Commands::Worker { .. } | Commands::Coordinator { .. } => {
-            Some("内部processはtask helperだけが起動できます".into())
-        }
-        Commands::Submit {
-            task_id,
-            objective,
-            branch,
-            depends_on,
-            resource,
-            ci_label,
-            ..
-        } => (!valid_id(&task_id)
-            || !safe_text(&objective, 32 * 1024)
-            || branch.is_some_and(|branch| !worktree::valid_branch(&branch))
-            || depends_on.iter().any(|id| !valid_id(id) || id == &task_id)
-            || resource.iter().any(|name| !resource_name(name))
-            || !valid_ci_labels(&ci_label))
-        .then(|| "codex-taskの登録内容が不正です".into()),
-        Commands::Show { task_id }
-        | Commands::Events { task_id, .. }
-        | Commands::Pause { task_id }
-        | Commands::Ack { task_id, .. }
-        | Commands::Retention { task_id, .. }
-        | Commands::Collect { task_id }
-        | Commands::SyncCompleted { task_id } => {
-            (!valid_id(&task_id)).then(|| "task IDが不正です".into())
-        }
-        Commands::CloseUnmerged {
-            task_id,
-            pr,
-            head,
-            reason,
-        } => (!valid_id(&task_id) || !valid_closed_unmerged(pr, &head, &reason))
-            .then(|| "task ID・PR・固定head・終了理由を確認してください".into()),
-        Commands::Resume {
-            task_id,
-            instruction,
-            authorization,
-            ci_label,
-            ..
-        } => (!valid_id(&task_id)
-            || !safe_text(&instruction, 32 * 1024)
-            || !valid_ci_labels(&ci_label))
-        .then(|| "再開指示が不正です".into())
-        .or_else(|| {
-            authorization
-                .is_some_and(|text| !safe_text(&text, 32 * 1024))
-                .then(|| "元の利用者依頼が不正です".into())
-        }),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4950,39 +4883,5 @@ mod tests {
             fs::read_link(dangling).unwrap(),
             PathBuf::from("/missing-task-state-fixture")
         );
-    }
-
-    #[test]
-    fn internal_worker_and_unknown_arguments_are_not_public_operations() {
-        let args = |items: &[&str]| {
-            items
-                .iter()
-                .map(|item| item.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert!(
-            invocation_reason(&args(&[
-                "worker",
-                "--task-id",
-                "task-one",
-                "--generation",
-                "1",
-                "--lease-fd",
-                "3"
-            ]))
-            .is_some()
-        );
-        assert!(invocation_reason(&args(&["run", "--force"])).is_some());
-        assert!(
-            invocation_reason(&args(&[
-                "submit",
-                "--task-id",
-                "task-one",
-                "--objective",
-                "実装"
-            ]))
-            .is_none()
-        );
-        assert!(invocation_reason(&args(&["show", "--task-id", "../task-one"])).is_some());
     }
 }
