@@ -76,7 +76,6 @@
       "Rebasing, merging, cherry-picking and resolving conflicts on local work branches, and pushing work branches with --force-with-lease. Default branches such as main stay protected by hooks."
     ]
   },
-  "model": "claude-fable-5[1m]",
   "hooks": {
     "PreToolUse": [
       {
