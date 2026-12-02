@@ -1,0 +1,13 @@
+#!/bin/sh
+# dotfiles管理のglobal hook（core.hooksPath）。各hook名はこのscriptへのsymlinkで、
+# commit-msgではAIの署名・生成表記を、pre-pushでは保護branchへの直接pushと削除を拒否する。
+# どのhookでも、最後にrepository固有の.git/hooks/<hook名>があれば同じ引数・stdinで引き継ぐ。
+name="$(basename "$0")"
+guard="$HOME/.codex/hooks/block-git-write"
+if [ -x "$guard" ]; then
+  exec "$guard" --git-hook "$name" "$@"
+fi
+hook="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/$name"
+if [ -x "$hook" ]; then
+  exec "$hook" "$@"
+fi

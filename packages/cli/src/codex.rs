@@ -4316,6 +4316,8 @@ pub fn setup() -> Result<()> {
         anyhow::bail!("導入済みcodex-taskのversionを確認できません");
     }
     complete_setup_transaction(&codex_dir)?;
+    // Claude Code・Antigravity・人間の操作と共通のGit global hook。
+    crate::git_hooks::install(&dotfiles_path, &home)?;
 
     println!("\n✅ Codex CLI setup completed!");
     println!("\n💡 Next steps:");

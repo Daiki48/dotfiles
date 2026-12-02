@@ -64,22 +64,51 @@ cargo run -- [--distro <ubuntu|fedora>] <command> [command options]
 | `zellij` | Install Zellij. Ubuntu: `cargo install zellij`. Fedora: `dnf install zellij`. Symlinks `~/.config/zellij`. | yes |
 | `tmux` | Install tmux via apt/dnf, clone [TPM](https://github.com/tmux-plugins/tpm) (Tmux Plugin Manager) into `~/.config/tmux/plugins/tpm`, and symlink `~/.config/tmux/tmux.conf`. After setup, press `Ctrl+g` then `I` (capital i) inside tmux to install plugins. | yes |
 | `mise [TOOL@VERSION]...` | Install mise from its recommended apt/dnf repository. Optional tool arguments are installed and recorded in the global mise config; with no arguments, only mise itself is installed. Shell activation is provided by the managed `.zshrc`. | yes |
-| `claude` | Run after `codex` to reuse the installed helpers and shared instructions. Installs Claude Code when needed, links skills and agents, and merges the instruction, attribution and hook settings into existing personal settings. | no |
+| `claude` | Run after `codex` to reuse the installed helpers and shared instructions. Installs Claude Code when needed, links skills and agents, merges the instruction, attribution, hook, `api.github.com` deny rule and auto mode trust entries into existing personal settings, and installs the shared Git global hooks. | no |
 | `codex` | Require a trusted Codex CLI at `~/.local/bin/codex`, symlink shared instructions, safety rules, Skills, and the generic disk-cleanup policy, then release-build and atomically install the Rust Git/GitHub hook plus `codex-worktree`, `codex-delivery`, `codex-task`, `codex-discussions`, and `runner-storage-cleanup` multi-call helpers. The setup preflights every managed destination before mutation and idempotently migrates local Codex config; it never executes `codex`, `cargo`, or `npm` from `PATH`. Machine-local trust and TUI settings are preserved. | no |
 | `clean-disk [--dry-run]` | Inspect configured development roots, remove old inactive rebuildable Rust caches, ask `y/N` before deleting expired trash, and invoke explicitly registered project-owned runner cleanup adapters. Active or technically unverified paths are never overrideable. | no |
-| `antigravity` | Require an installed Antigravity CLI (`agy`) and symlink `~/.gemini/GEMINI.md` with concise, evidence-based working instructions. Refuse conflicting destinations. Run from the normal dotfiles checkout after merging. | no |
+| `antigravity` | Run after `codex`. Require an installed Antigravity CLI (`agy`), symlink `~/.gemini/GEMINI.md` and the shared `~/.gemini/AGENTS.md`, register the shared guard in `~/.gemini/config/hooks.json` (other hooks are kept), and install the shared Git global hooks. Refuse conflicting destinations. Run from the normal dotfiles checkout after merging. | no |
 
 #### AI CLI configuration policy
 
-Codex uses a single `codex-autonomous` permission profile. It extends the built-in workspace
-profile, explicitly grants Git metadata writes under each workspace root, and keeps the
-workspace network behavior enabled. `on-request` approvals are routed through auto-review. A
-PreToolUse hook validates Git and GitHub writes before they run, and deny rules block destructive
-operations.
-Implementation, fix, addition, and build requests use the managed `codex-worktree` command;
-investigation, design, review, and diagnosis alone do not create a worktree. See
-[Codex worktree運用ガイド](docs/codex-worktrees.ja.md) for the lifecycle, recovery, and safety
-boundaries. The managed root follows the [OpenAI Git worktrees documentation](https://learn.chatgpt.com/docs/environments/git-worktrees).
+Codex, Claude Code and Antigravity CLI are peers: they read the same working agreement
+(`.codex/AGENTS.md`, linked as `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.gemini/AGENTS.md`)
+and none of them is a lead or an assistant of another.
+
+Only three rules are enforced by configuration instead of prompts. One Rust guard
+(`~/.codex/hooks/block-git-write`, with `--claude` / `--agy` entry points) runs as the
+PreToolUse hook of each agent, and Git global hooks under `~/.config/git/hooks` (`core.hooksPath`)
+cover every tool that uses local Git:
+
+- GitHub operations use `gh`; HTTP clients calling the GitHub API directly are denied.
+- Commit messages, PR/Issue bodies and comments must not contain AI signatures, "generated with"
+  notes or session links (also checked by the `commit-msg` hook for humans and other tools).
+- Shared history is protected: direct pushes to `main`/`master`/the default branch, force pushes
+  without `--force-with-lease`, remote ref deletion, `--no-verify` and `core.hooksPath` overrides,
+  releases, repository settings, secrets and manual workflow runs are denied. `gh pr merge` is
+  allowed only when every PR check has passed. Humans can bypass the `pre-push` hook with
+  `git push --no-verify` when they really need to push a protected branch.
+
+Everything else, including rebase, merge, cherry-pick, stash, conflict resolution and chained
+commands, is left to each agent's own safety model (Claude Code auto mode, Codex auto-review,
+Antigravity auto mode). Private repositories on GitHub Free cannot use Rulesets, so these local
+checks are operational guards, not a sandbox: GitHub integrations of desktop apps and programs
+that bypass the hooks are outside their reach. Every standard client-side hook name in
+`~/.config/git/hooks` is a symlink to one dispatcher, so a repository's own `.git/hooks/<name>`
+(pre-commit, post-checkout, Git LFS hooks and so on) still runs with the same arguments and stdin.
+`reference-transaction` and `post-index-change` are not forwarded because they run on every ref or
+index update. Repositories that set their own `core.hooksPath` (for example husky) are covered only
+by the agent hooks.
+
+Git and GitHub write operations seen by the agent hooks are appended to
+`~/.local/state/agent-ops/operations.log` (mode 0600, rotated at 10 MiB to `operations.log.1`) with
+the time, agent, decision, repository, branch and the command. Message bodies, titles, headers,
+environment assignments and secret-like values are redacted. The log stays outside every
+repository and is never published.
+
+Parallel work uses git worktrees. The managed `codex-worktree` command is still available
+for creation, recovery and cleanup, but each tool's own worktree support works too. See
+[Codex worktree運用ガイド](docs/codex-worktrees.ja.md) for the managed lifecycle.
 
 複数Issueの並列開発には[`codex-task`](docs/codex-tasks.ja.md)を使えます。FedoraとWSL2 Ubuntuの各hostで
 taskを保持し、共通Rust処理がworker・CI待機・統合順序を管理します。`parallel-development` Skillが
@@ -97,31 +126,16 @@ Zshの共有rcは`HOME`が現在accountのhomeと一致することを確認し�
 writableでない、symlinkでない単一hard linkの通常fileだけを読みます。`chmod 600 ~/.zshrc.local`を推奨します。
 読込みは共有PATH設定後・mise有効化前なので、mise管理toolの優先順位を維持します。
 
-Ordinary editing and testing run inside the sandbox. The explicit `.git` grant is process-agnostic:
-the managed hook is an operational policy guard for recognized Git, GitHub, helper, and destructive
-commands, not an adversarial process sandbox. Non-destructive tool internals may operate within the
-granted workspace, while recognized direct destructive operations remain prohibited. Hook-validated
-normal commits, pushes to
-the current non-protected work branch, Draft PR creation, and reversible Issue/PR lifecycle
-updates are allowlisted so the workflow does not pause for approval. The hook validates the
-current repository, explicit target IDs, canonical arguments, metadata, and detected secrets.
+Codex uses a single `codex-autonomous` permission profile with auto-review. Its execpolicy rules
+(`.codex/rules/default.rules`) only forbid force pushes without a lease, remote ref deletion and
+bulk pushes, and ask before `git reset --hard`, `git clean` and file deletion. Codex setup
+explicitly enables persisted goals/automatic continuation and disables the under-development
+rollout budget tracker because its shared token limit stops turns at exhaustion.
 
-Codex setup explicitly enables persisted goals/automatic continuation. It disables the
-under-development rollout budget tracker because its shared token limit stops turns at exhaustion.
-AGENTS.md keeps work bounded by the requested outcome, observable acceptance conditions, and
-evidence-based stopping rules.
-It continues to reject protected-branch or force/delete/tag pushes, destructive cleanup,
-arbitrary GitHub API mutations, and repository mismatches. Draft PR後のreview receipt、Ready化、
-merge、main同期、managed cleanupは専用[`codex-delivery` helper](docs/codex-delivery.ja.md)だけを
-経路とし、直接の`gh pr merge`や`git worktree remove/prune`は行いません。失敗、timeout、pending、
-dirty、stale、conflict、判定不能時はPR、branch、worktreeを保持します。任意の削除が必要な場合、
-Codexは対象を`.codex-trash/<timestamp>/`へ移し、そのdirectoryをstageまたは自動削除しません。
-managed root内でmerged、main到達性、clean、未pushなしを厳格に証明したcleanupだけが自律削除の例外です。
-そのcleanupではreview済みSHAをleaseにしたremote task branch削除だけを限定的に許可します。
-既知の再生成可能なignored artifactだけはworktreeとともに破棄できますが、`.codex-trash`や未知の
-ignored artifactは停止し、stateをatomic保存して途中から再検証・再開します。
-The guard checks direct Bash invocations; arbitrary programs, privileged concurrent PR/repository
-mutations, and same-user races remain outside its security boundary.
+The managed Stop hook no longer prevents a session from ending; it only records task hand-offs so
+an unfinished task can be resumed with the same Task ID. `codex-delivery` receipts and gates are
+optional tools: agents may merge with `gh pr merge` after checks pass. Arbitrary deletions are
+moved to `.codex-trash/<timestamp>/` after confirmation and never staged or deleted automatically.
 
 New delivery receipts do not require machine-audit comments on a PR. Codex must not post schema
 JSON, fingerprint chains, digests, or internal round logs to Issues or PRs; only human-readable
