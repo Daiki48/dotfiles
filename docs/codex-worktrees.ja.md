@@ -267,7 +267,9 @@ markerを先に移すため途中失敗時の通常create/cleanupは拒否され
 同じtask ID、path、branchの競合を防ぎます。
 
 PRが未mergeの間はworktreeを自動削除しません。mergeは必要なcheckの成功、conflictなし、最新baseを確認してから
-`gh pr merge`で行い、merge後は`codex-worktree retire`でworktreeとbranchを片付けます。`codex-delivery`の
+`gh pr merge`で行い、merge後は`codex-worktree retire`でworktreeとbranchを片付けます。
+GitHubのrepository設定でAutomatically delete head branchesを有効にすると、merge時にremote作業branchが自動削除され、
+retireが要求するremote作業branchの削除を手作業なしで満たせます。`codex-delivery`の
 receipt・gateを使う経路も任意で残しています。
 未commit・未push・dirtyな変更を破壊する操作も実装しません。失敗、timeout、pending、dirty、
 stale、conflict、判定不能の場合はPR・branch・worktreeを保持し、`list`と`doctor`で再開点を
