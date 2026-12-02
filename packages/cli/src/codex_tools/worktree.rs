@@ -3052,11 +3052,6 @@ fn parse_args(args: &[OsString]) -> Result<ParsedArgs, String> {
     Ok(parsed)
 }
 
-pub(super) fn valid_merge_base_args(args: &[String]) -> bool {
-    args.first().is_some_and(|arg| arg == "merge-base")
-        && parse_args(&args.iter().map(OsString::from).collect::<Vec<_>>()).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

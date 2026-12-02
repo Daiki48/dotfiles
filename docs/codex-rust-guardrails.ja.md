@@ -20,7 +20,7 @@ atomic installします。起動時は実行file名で処理を分岐します�
 - `~/.local/bin/codex-discussions`
 - `~/.local/bin/codex-gasostudy-control-plane`
 
-hookのallow/deny、worktree manifest、delivery receipt v1〜v5の読み取り互換性と再開stateは従来の
+worktree manifest、delivery receipt v1〜v5の読み取り互換性と再開stateは従来の
 外部契約を維持します。receipt v6とhelper CLIはlow/mediumでmain agentのself-review、high/criticalで独立review、
 criticalで必要な場合だけ専門reviewを要求します。v6 receiptはprivateなmanaged stateへ保存し、PR commentへ内部監査用JSONを投稿しません。既存v5 receiptのledger証拠は進行中taskの再開時だけ読み取り専用で検証します。設定移行では旧Python hookの定義を取り除き、Rust binaryを直接実行する定義へ置き換えます。
 
@@ -41,30 +41,24 @@ criticalで必要な場合だけ専門reviewを要求します。v6 receiptはpr
 release binaryは外部commandを実行せず停止します。CIのunit test binaryだけは、namespace非対応hostでもfixtureを検証できるよう、
 process group・subreaper・run markerによるtest専用fallbackを使用します。
 managed file、manifest、receipt、stateは一時fileの同期とrenameを使い、途中状態を明示的に再開または拒否します。
-Git実行時はsystem/global設定と環境変数を隔離し、repository-localの外部実行・transport変更設定を検出した場合も
+helper（`codex-worktree`・`codex-delivery`・`codex-discussions`など）は、Git実行時にsystem/global設定と環境変数を隔離し、repository-localの外部実行・transport変更設定を検出した場合も
 停止します。平文HTTPのGitHub remoteと`file`/`git`/`ext` transportを拒否し、TLS検証を固定します。SSHは
 `-F /dev/null`でuser設定を隔離します。GitHub CLIは認証情報だけをprivateな一時設定へsnapshotし、
 proxyや`http_unix_socket`などの既存設定を引き継ぎません。browser・editorを起動するoptionも拒否します。
-`--body-file`は同じfile descriptorから検査した内容をprivate snapshotへ固定してから実行します。binary差分は
+`codex-discussions`の本文fileは、同じfile descriptorから読んで検査した内容をそのまま送信します。binary差分は
 拡張子やGitのbinary判定だけでは一律拒否せず、Codexがstage前に実体形式、依頼scope内の用途、入手・生成経路、
 構造、metadata、埋め込み・末尾data、サイズ、秘密情報を形式に適したread-only手段で検査します。画像は利用可能なら
 視覚確認も行います。Codex自身がcurrent taskで生成し、入力と生成手順を追跡できるbinaryも検査を省略しません。
-監査結果は「検査済みで許容」「危険を検出」「検証不能」の3段階とし、許容だけをcommit対象にします。hookによる
-秘密情報を保持し得るpathの拒否と、検査可能なtext差分の秘密情報・AI帰属検査はbinaryを許可する場合も維持します。
+監査結果は「検査済みで許容」「危険を検出」「検証不能」の3段階とし、許容だけをcommit対象にします。検査可能なtext差分の秘密情報・AI帰属の確認は、binaryを許可する場合も維持します。
 
-`PreToolUse`のdenyは、stableな`codex-guard:<rule-id>`、直接理由、安全上の根拠、次に取る操作、未実行であることを
-`systemMessage`と`permissionDecisionReason`の両方へ返します。Codexは同じ構文で再試行せず、表示された正規形または
-独立したtool callへ切り替えます。command本文や検出した秘密情報そのものはfeedbackへ複製しません。
-
-読み取り専用の`git`・`gh`は、`;`、`&&`、改行だけからなる単純chainであれば、他のcommandと連結できます。
-hookはguard対象segmentをそれぞれ独立して検証し、system Git/GitHub CLIと固定environmentへ個別にrewriteします。
-Git/GitHubの書き込み、`codex-worktree`、`codex-delivery`、`codex-discussions`、pipe、fallback/background operator、redirection、
-shell環境・cwd変更は引き続き単独の直接commandへ限定します。
+`PreToolUse` hookはcommandを書き換えず、許可するか理由付きで拒否するかだけを返します。拒否理由には
+command本文や検出した秘密情報そのものを複製しません。検査対象は`gh`の利用、AI署名、共有履歴の保護に限り、
+commandの連結やrebase・merge・conflict解消は制限しません（[GitHub運用ガイド](github-guardrails.ja.md#ローカルguardの範囲)）。
 
 `codex-worktree`は安全境界としてglobalとrepository固有の`credential.helper`を無効化します。canonicalな
 `https://github.com/<owner>/<repository>`だけは、認証情報をprivateな一時設定へsnapshotし、固定したsystem `gh`の
 `auth git-credential`を1件だけ復元します。SSH、GitHub以外、不正形式やcredentialを含むURLにはHTTPS helperを
-追加しません。`codex-delivery`も同じ固定済みの認証経路だけを使用します。hook用の一時GH設定は、GitHub CLIが
+追加しません。`codex-delivery`も同じ固定済みの認証経路だけを使用します。helper用の一時GH設定は、GitHub CLIが
 移行時に生成する`config.yml`を含めて所有者・mode・link数・size・名前を検証し、短いTTL後に回収します。
 
 ## 性能と品質保証
@@ -113,8 +107,7 @@ receipt は通常の `codex-delivery record-review` で作成し、現行の通�
 テスト成功、修正必須指摘ゼロ、対象 task・repository・head の一致を検査します。
 Issue にあるレビューの要約だけでは実行できません。
 
-hookはPATH上の名前、単一command、固定repository、固定SHA・IDを検査し、実行中hookと同じbytesのinstalled
-helperへrewriteします。helperは実行直前にもUID/GID 1000、固定repository/common Git、ready manifest、
+helperは実行直前にUID/GID 1000、固定repository/common Git、ready manifest、
 Git worktree登録、branch/HEAD/clean、executorのGit blobとcheckout bytes、固定出力先を照合します。
 Gitはcredentialと継承環境を除去して読み取り専用で実行し、外部実行を持つlocal configを拒否します。
 executorはSHA256検査後にsealed memfdへ固定し、7つの固定環境変数だけでBash privileged modeのstdinへ渡します。

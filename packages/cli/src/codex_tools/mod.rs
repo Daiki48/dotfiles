@@ -5,7 +5,6 @@ pub(crate) mod discussions;
 pub(crate) mod gasostudy;
 // 旧hookの判定はagent_guardへ置き換えた。helperが共有する検証関数だけを使い、
 // 未使用になった判定は重いdelivery手続きの簡素化（Issue #138の段階3）で撤去する。
-#[allow(dead_code)]
 pub(crate) mod guard;
 pub(crate) mod process;
 #[cfg(test)]
