@@ -875,10 +875,16 @@ fn execute_verified_agent(
     })?;
     let stdout = std::mem::take(&mut *captured.lock().map_err(|_| "worker出力を確認できません")?);
     let (completed, session, report) = parse_agent_output(executor, &stdout);
+    // 失敗時だけ、CLIが示した理由の短い要約を残す（利用枠切れ・認証切れ等を区別するため）。
+    let error = if output.status.success() && completed {
+        None
+    } else {
+        agent_error(executor, &stdout, &output.stderr)
+    };
     // 生ログ・tool引数・認証情報は保存しない。sessionは診断用の参照で、再開には使わない。
     store::atomic_json(
         &execution_path,
-        &json!({"executor":executor.name(),"session":session,"completed":completed,"exit_code":output.status.code()}),
+        &json!({"executor":executor.name(),"session":session,"completed":completed,"exit_code":output.status.code(),"error":error}),
     )?;
     if let Some(before) = before
         && workspace_snapshot(&workspace)? != before
@@ -889,8 +895,11 @@ fn execute_verified_agent(
         ));
     }
     if !output.status.success() || !completed {
+        let reason = error
+            .map(|error| format!("（{error}）"))
+            .unwrap_or_default();
         return Err(format!(
-            "{} workerの正常終了を確認できません。execution記録を保持しました",
+            "{} workerの正常終了を確認できません{reason}。execution記録を保持しました",
             executor.name()
         ));
     }
@@ -900,6 +909,45 @@ fn execute_verified_agent(
         return Err("worker報告の実行世代が一致しません".into());
     }
     Ok(report)
+}
+
+const MAX_AGENT_ERROR_CHARS: usize = 300;
+
+/// 失敗したCLIの理由を1行に要約する。Claude Codeはerror結果の`result`、
+/// それ以外はstderrの最後の空でない行を使い、制御文字を除いて長さを制限する。
+/// 秘密情報らしい値を含む場合は本文を残さない。
+fn agent_error(executor: Executor, stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    let reported = match executor {
+        Executor::Claude => serde_json::from_slice::<Value>(stdout)
+            .ok()
+            .filter(|value| value["is_error"] == true)
+            .and_then(|value| value["result"].as_str().map(str::to_string))
+            .filter(|result| !result.trim().is_empty()),
+        _ => None,
+    };
+    let text = reported.or_else(|| {
+        String::from_utf8_lossy(stderr)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(str::to_string)
+    })?;
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if crate::codex_tools::guard::contains_secret(&line) {
+        return Some("秘密情報の可能性があるため理由の本文を省略しました".into());
+    }
+    let mut summary: String = line.chars().take(MAX_AGENT_ERROR_CHARS).collect();
+    if line.chars().count() > MAX_AGENT_ERROR_CHARS {
+        summary.push('…');
+    }
+    Some(summary)
 }
 
 /// CLIの最終JSONから、正常終了・session参照・報告を取り出す。
@@ -1067,6 +1115,79 @@ mod tests {
         stream.feed(b"{\"type\":").unwrap();
         assert!(stream.feed(b"").is_err());
         assert!(Stream::default().feed(&vec![b'x'; MAX_LINE + 1]).is_err());
+    }
+
+    #[test]
+    fn agent_failure_reason_is_summarized() {
+        // Claude Codeは利用枠切れ等をis_errorの結果として返す。改行を潰し、長さを制限する。
+        let limited = json!({"type":"result","subtype":"success","is_error":true,
+            "result":"You're out of usage credits.\nSwitch to another model."});
+        assert_eq!(
+            agent_error(
+                Executor::Claude,
+                &serde_json::to_vec(&limited).unwrap(),
+                b""
+            )
+            .as_deref(),
+            Some("You're out of usage credits. Switch to another model.")
+        );
+        let long = json!({"is_error":true,"result":"x".repeat(1000)});
+        let summary =
+            agent_error(Executor::Claude, &serde_json::to_vec(&long).unwrap(), b"").unwrap();
+        assert_eq!(summary.chars().count(), MAX_AGENT_ERROR_CHARS + 1);
+        // JSONを返さずに落ちた場合や他のCLIは、stderrの最後の行を使う。
+        assert_eq!(
+            agent_error(
+                Executor::Antigravity,
+                b"",
+                b"starting\nfatal: example failure\n\n"
+            )
+            .as_deref(),
+            Some("fatal: example failure")
+        );
+        assert_eq!(
+            agent_error(Executor::Claude, b"not json", b"error: example\n").as_deref(),
+            Some("error: example")
+        );
+        // 多byte文字もchar単位で制限し、ちょうど上限なら省略記号を付けない。
+        let japanese = json!({"is_error":true,"result":"あ".repeat(1000)});
+        let summary = agent_error(
+            Executor::Claude,
+            &serde_json::to_vec(&japanese).unwrap(),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(summary.chars().count(), MAX_AGENT_ERROR_CHARS + 1);
+        assert!(summary.ends_with('…'));
+        let exact = json!({"is_error":true,"result":"あ".repeat(MAX_AGENT_ERROR_CHARS)});
+        let summary =
+            agent_error(Executor::Claude, &serde_json::to_vec(&exact).unwrap(), b"").unwrap();
+        assert_eq!(summary, "あ".repeat(MAX_AGENT_ERROR_CHARS));
+        // 空のresultではstderrを使い、制御文字は空白に置き換える。
+        let empty = json!({"is_error":true,"result":"  "});
+        assert_eq!(
+            agent_error(
+                Executor::Claude,
+                &serde_json::to_vec(&empty).unwrap(),
+                b"\x1b[31merror: example\x1b[0m\n"
+            )
+            .as_deref(),
+            Some("[31merror: example [0m")
+        );
+        // 秘密情報らしい値は本文を残さない。
+        let secret = format!("auth failed: {}{}", concat!("gh", "p_"), "A".repeat(36));
+        let summary = agent_error(Executor::Antigravity, b"", secret.as_bytes()).unwrap();
+        assert!(!summary.contains("AAAA"));
+        // 成功結果のresultや空のstderrは理由にしない。
+        let success = json!({"is_error":false,"result":"done"});
+        assert_eq!(
+            agent_error(
+                Executor::Claude,
+                &serde_json::to_vec(&success).unwrap(),
+                b" \n"
+            ),
+            None
+        );
     }
 
     fn sample_report() -> Value {
