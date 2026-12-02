@@ -52,9 +52,18 @@ codex-task resume --task-id issue-125 --instruction 'Antigravityで続ける' --
 
 どの実行役も同じ報告schema・task worktree・停止要求・子process回収を使います。レビューと診断の段階は
 読み取り専用で起動します（Codexはsandboxを`read-only`、Claude Codeは編集toolを無効化、Antigravityは
-`--sandbox`）。Codex以外の読み取り専用はOS sandboxより弱いため、Git/GitHubの書込みは共通hookで止まりますが、
-shell経由のfile変更はpromptの指示に依存します。実行役の変更は`resume --executor`だけで行い、
-workerの停止を確認してから切り替えます。
+`--sandbox`）。Codex以外の読み取り専用はOS sandboxより弱いため、Git/GitHubの書込みは共通hookで止め、
+reviewでは起動前後のHEADと作業treeを比較して、変化があればreviewを失敗として診断へ戻します。
+診断は親checkoutで動くため比較せず、promptの指示に依存します。
+
+- 実行役は登録時に保存し、既存taskの再登録で`--executor`を省略すると保存済みの実行役を保ちます。
+  違う実行役を指定した再登録は、taskを変更せずに拒否します。
+- 実行役の変更は`resume --executor`だけで行い、workerの停止を同じlock下で確認してから、追加指示と一緒に保存します。
+- 起動前に、各CLIの設定でshell tool（Claude Codeは`^Bash$`、Antigravityは`run_command`）を対象にした
+  共通hookが登録されていることを確認します。未登録・別path・全hook無効化（`disableAllHooks`）なら起動しません。
+- coordinator（`start`・`run`・`reconcile`）は、どの実行役のtaskでもCodex CLIと既存のCodex設定を前提に動きます。
+- 実行役を保存したtaskは、この機能より前のhelperでは読めません。helperを戻す場合は、Codex以外のtaskを先に完了させてください。
+- `execution.json`のsession IDは診断用の参照で、Claude Codeでは保存しないsessionのため再開には使えません。
 
 親が作業を分割するときは、`--authorization '利用者の元の目的・明示境界'`を別に保存します。
 `--objective`は今回の部分作業です。通常はfinishまで進み、利用者が明示した場合だけ

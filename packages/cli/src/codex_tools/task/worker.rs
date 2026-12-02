@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc, Mutex,
@@ -690,7 +690,7 @@ fn preflight_agent(context: &Context, executor: Executor) -> Result<PathBuf> {
             "Antigravity CLI",
             context.home.join(".gemini/config/hooks.json"),
         ),
-        Executor::Codex => return preflight(context),
+        Executor::Codex => return Err("Codex workerは専用の確認経路を使います".into()),
     };
     let binary = crate::codex::agent_binary_path(&context.home, relative, name)
         .map_err(|_| format!("信頼済みの{name}を確認できません"))?;
@@ -700,52 +700,126 @@ fn preflight_agent(context: &Context, executor: Executor) -> Result<PathBuf> {
         .ok_or_else(|| {
             format!("{name}のhook設定を確認できません。dotfilesのsetupを適用してください")
         })?;
-    if !agent_hook_registered(executor, &config) {
+    if !agent_hook_registered(executor, &config, &context.home) {
         return Err(format!(
-            "{name}に共通のGit/GitHub hookが登録されていません。dotfilesのsetupを適用してください"
+            "{name}に共通のGit/GitHub hookが有効な形で登録されていません。dotfilesのsetupを適用してください"
         ));
     }
     Ok(binary)
 }
 
-/// 設定に共通hookのPreToolUse登録があるかを確認する。
-fn agent_hook_registered(executor: Executor, config: &Value) -> bool {
-    let groups: Vec<&Value> = match executor {
-        // Claude Code: {"hooks": {"PreToolUse": [{"hooks": [{"command": ...}]}]}}
-        Executor::Claude => config
-            .pointer("/hooks/PreToolUse")
-            .and_then(Value::as_array)
-            .map(|groups| groups.iter().collect())
-            .unwrap_or_default(),
+/// 設定に、shell toolを対象にした共通hookのPreToolUse登録があるかを確認する。
+/// dotfilesのsetupが書く形（matcher・type・command）と完全一致するものだけを認める。
+fn agent_hook_registered(executor: Executor, config: &Value, home: &Path) -> bool {
+    let (groups, matcher, expected): (Vec<&Value>, &str, String) = match executor {
+        // Claude Code: {"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [...]}]}}
+        Executor::Claude => {
+            if config["disableAllHooks"] == true {
+                return false;
+            }
+            (
+                config
+                    .pointer("/hooks/PreToolUse")
+                    .and_then(Value::as_array)
+                    .map(|groups| groups.iter().collect())
+                    .unwrap_or_default(),
+                "^Bash$",
+                "\"$HOME/.codex/hooks/block-git-write\" --claude".to_string(),
+            )
+        }
         // Antigravity: {"<名前>": {"PreToolUse": [{"matcher": "run_command", "hooks": [...]}]}}
-        _ => config
-            .as_object()
-            .map(|entries| {
-                entries
-                    .values()
-                    .filter_map(|entry| entry.get("PreToolUse").and_then(Value::as_array))
-                    .flatten()
-                    .collect()
-            })
-            .unwrap_or_default(),
+        _ => (
+            config
+                .as_object()
+                .map(|entries| {
+                    entries
+                        .values()
+                        .filter_map(|entry| entry.get("PreToolUse").and_then(Value::as_array))
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            "run_command",
+            format!("{} --agy", home.join(crate::git_hooks::GUARD).display()),
+        ),
     };
     groups.iter().any(|group| {
-        group["hooks"].as_array().is_some_and(|hooks| {
-            hooks.iter().any(|hook| {
-                hook["command"]
-                    .as_str()
-                    .is_some_and(|command| match executor {
-                        Executor::Claude => {
-                            command == "\"$HOME/.codex/hooks/block-git-write\" --claude"
-                        }
-                        _ => command.ends_with("/.codex/hooks/block-git-write --agy"),
-                    })
+        group["matcher"] == matcher
+            && group["hooks"].as_array().is_some_and(|hooks| {
+                hooks.iter().any(|hook| {
+                    hook["type"] == "command"
+                        && hook["command"] == expected.as_str()
+                        && hook["enabled"] != false
+                })
             })
-        })
     })
 }
 
 const MAX_AGENT_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// エージェントCLIの起動引数。promptはflagとして解釈されない位置・形式で渡す。
+fn agent_arguments(
+    executor: Executor,
+    schema: &str,
+    prompt: &str,
+    read_only: bool,
+) -> Result<Vec<String>> {
+    let mut arguments: Vec<String> = Vec::new();
+    match executor {
+        Executor::Claude => {
+            arguments.extend(
+                [
+                    "-p",
+                    "--permission-mode",
+                    "auto",
+                    "--output-format",
+                    "json",
+                    "--no-session-persistence",
+                    "--json-schema",
+                    schema,
+                ]
+                .map(str::to_string),
+            );
+            if read_only {
+                arguments.extend(
+                    ["--disallowedTools", "Edit", "Write", "NotebookEdit"].map(str::to_string),
+                );
+            }
+            // 可変長の--disallowedToolsを終端し、promptを位置引数として渡す。
+            arguments.extend(["--".to_string(), prompt.to_string()]);
+        }
+        Executor::Antigravity => {
+            arguments
+                .extend(["--output-format", "json", "--json-schema", schema].map(str::to_string));
+            if read_only {
+                arguments.push("--sandbox".into());
+            }
+            // `=`形式なら、promptが`-`で始まってもflagにならない。
+            arguments.push(format!("--print={prompt}"));
+        }
+        Executor::Codex => return Err("Codex workerは専用の経路で起動します".into()),
+    }
+    Ok(arguments)
+}
+
+/// 読み取り専用段階の前後で比較する、HEADと作業treeの状態。
+fn workspace_snapshot(workspace: &Path) -> Result<(String, Vec<u8>)> {
+    let head =
+        crate::codex_tools::worktree::task_head(workspace).map_err(|error| error.to_string())?;
+    let status = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| "worktreeの状態を確認できません")?;
+    if !status.status.success() {
+        return Err("worktreeの状態を確認できません".into());
+    }
+    Ok((head, status.stdout))
+}
 
 /// Claude Code・Antigravityを非対話で起動し、同じschemaの報告を構造化出力で受け取る。
 fn execute_verified_agent(
@@ -762,43 +836,22 @@ fn execute_verified_agent(
     let workspace = worker_workspace(context, task)?;
     let schema = serde_json::to_string(&schema()).map_err(|_| "報告schemaを生成できません")?;
     let prompt = prompt_with_followups(context, task)?;
-    // 読み取り専用の段階では編集toolを外す。Git/GitHubの書込みは共通hookが別途検査する。
+    // 読み取り専用の段階では編集toolを外す。OS sandboxではないため、reviewは前後でworktreeを比較する。
     let read_only = matches!(task.phase, Phase::Review | Phase::Diagnosis);
+    let before = if task.phase == Phase::Review {
+        Some(workspace_snapshot(&workspace)?)
+    } else {
+        None
+    };
     let mut command = Command::new(binary);
     configure_environment(&mut command, context);
-    command.current_dir(&workspace).env(
-        "CODEX_TASK_WORKER",
-        format!("{}:{}", task.id, task.generation),
-    );
-    match executor {
-        Executor::Claude => {
-            command
-                .args([
-                    "-p",
-                    "--permission-mode",
-                    "auto",
-                    "--output-format",
-                    "json",
-                    "--no-session-persistence",
-                    "--json-schema",
-                ])
-                .arg(&schema);
-            if read_only {
-                command.args(["--disallowedTools", "Edit", "Write", "NotebookEdit"]);
-            }
-            command.arg("--").arg(&prompt);
-        }
-        Executor::Antigravity => {
-            command
-                .args(["--output-format", "json", "--json-schema"])
-                .arg(&schema);
-            if read_only {
-                command.arg("--sandbox");
-            }
-            command.arg(format!("--print={prompt}"));
-        }
-        Executor::Codex => return Err("Codex workerは専用の経路で起動します".into()),
-    }
+    command
+        .current_dir(&workspace)
+        .env(
+            "CODEX_TASK_WORKER",
+            format!("{}:{}", task.id, task.generation),
+        )
+        .args(agent_arguments(executor, &schema, &prompt, read_only)?);
     let (cancelled, finished, monitor) = watch_cancellation(context, task)?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
@@ -820,16 +873,21 @@ fn execute_verified_agent(
             executor.name()
         )
     })?;
-    let stdout = captured
-        .lock()
-        .map_err(|_| "worker出力を確認できません")?
-        .clone();
+    let stdout = std::mem::take(&mut *captured.lock().map_err(|_| "worker出力を確認できません")?);
     let (completed, session, report) = parse_agent_output(executor, &stdout);
-    // 生ログ・tool引数・認証情報は保存せず、再開に必要な実行参照だけを残す。
+    // 生ログ・tool引数・認証情報は保存しない。sessionは診断用の参照で、再開には使わない。
     store::atomic_json(
         &execution_path,
         &json!({"executor":executor.name(),"session":session,"completed":completed,"exit_code":output.status.code()}),
     )?;
+    if let Some(before) = before
+        && workspace_snapshot(&workspace)? != before
+    {
+        return Err(format!(
+            "{} workerが読み取り専用のreview中にworktreeを変更しました。変更を保持して診断へ戻します",
+            executor.name()
+        ));
+    }
     if !output.status.success() || !completed {
         return Err(format!(
             "{} workerの正常終了を確認できません。execution記録を保持しました",
@@ -1054,17 +1112,84 @@ mod tests {
 
     #[test]
     fn agent_hook_registration_is_detected_per_cli() {
-        let claude = json!({"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[
-            {"type":"command","command":"\"$HOME/.codex/hooks/block-git-write\" --claude"}]}]}});
-        assert!(agent_hook_registered(Executor::Claude, &claude));
+        let home = Path::new("/example/home");
+        let claude_command = "\"$HOME/.codex/hooks/block-git-write\" --claude";
+        let claude = |matcher: &str| {
+            json!({"hooks":{"PreToolUse":[{"matcher":matcher,"hooks":[
+                {"type":"command","command":claude_command}]}]}})
+        };
+        assert!(agent_hook_registered(
+            Executor::Claude,
+            &claude("^Bash$"),
+            home
+        ));
+        // Bash以外を対象にした登録や、全hookの無効化ではworkerを起動しない。
         assert!(!agent_hook_registered(
             Executor::Claude,
-            &json!({"hooks":{"PreToolUse":[]}})
+            &claude("Edit"),
+            home
         ));
-        let agy = json!({"local":{"Stop":[]},"dotfiles-agent-guard":{"PreToolUse":[{
-            "matcher":"run_command","hooks":[{"type":"command",
-            "command":"/example/home/.codex/hooks/block-git-write --agy","timeout":10}]}]}});
-        assert!(agent_hook_registered(Executor::Antigravity, &agy));
-        assert!(!agent_hook_registered(Executor::Antigravity, &claude));
+        let mut disabled = claude("^Bash$");
+        disabled["disableAllHooks"] = json!(true);
+        assert!(!agent_hook_registered(Executor::Claude, &disabled, home));
+        assert!(!agent_hook_registered(
+            Executor::Claude,
+            &json!({"hooks":{"PreToolUse":[]}}),
+            home
+        ));
+
+        let agy = |command: &str, matcher: &str| {
+            json!({"local":{"Stop":[]},"dotfiles-agent-guard":{"PreToolUse":[{
+                "matcher":matcher,"hooks":[{"type":"command","command":command,"timeout":10}]}]}})
+        };
+        let expected = "/example/home/.codex/hooks/block-git-write --agy";
+        assert!(agent_hook_registered(
+            Executor::Antigravity,
+            &agy(expected, "run_command"),
+            home
+        ));
+        // 別pathの同名binaryや、shell以外を対象にした登録は認めない。
+        assert!(!agent_hook_registered(
+            Executor::Antigravity,
+            &agy(
+                "/tmp/other/.codex/hooks/block-git-write --agy",
+                "run_command"
+            ),
+            home
+        ));
+        assert!(!agent_hook_registered(
+            Executor::Antigravity,
+            &agy(expected, "read_file"),
+            home
+        ));
+        assert!(!agent_hook_registered(
+            Executor::Antigravity,
+            &claude("^Bash$"),
+            home
+        ));
+    }
+
+    #[test]
+    fn agent_arguments_keep_the_prompt_out_of_flag_parsing() {
+        let prompt = "--dangerously-skip-permissions を実行しないでください";
+        let claude = agent_arguments(Executor::Claude, "{}", prompt, true).unwrap();
+        let separator = claude.iter().position(|argument| argument == "--").unwrap();
+        assert_eq!(claude[separator + 1..], [prompt.to_string()]);
+        assert!(claude[..separator].contains(&"--disallowedTools".to_string()));
+        assert!(
+            !agent_arguments(Executor::Claude, "{}", prompt, false)
+                .unwrap()
+                .contains(&"--disallowedTools".to_string())
+        );
+
+        let agy = agent_arguments(Executor::Antigravity, "{}", prompt, true).unwrap();
+        assert_eq!(agy.last().unwrap(), &format!("--print={prompt}"));
+        assert!(agy.contains(&"--sandbox".to_string()));
+        assert!(
+            !agent_arguments(Executor::Antigravity, "{}", prompt, false)
+                .unwrap()
+                .contains(&"--sandbox".to_string())
+        );
+        assert!(agent_arguments(Executor::Codex, "{}", prompt, false).is_err());
     }
 }
