@@ -753,6 +753,19 @@ pub(crate) fn task_ci_label_args(
 
 pub(crate) const DELIVERY_BUSY: &str = lane::BUSY;
 
+/// GitHubでclosedかつ未mergeと照合済みのPRが持つ納品予約を解放する。
+/// 結果は`released`・`absent`（予約なし）・`mismatch`（同じPRの予約がtaskかheadの不一致で残る）。
+pub(crate) fn release_closed_unmerged_lane(
+    repository: &str,
+    task: &str,
+    pr: u64,
+    head: &str,
+) -> std::result::Result<&'static str, String> {
+    lane::release_closed(repository, task, pr, head)
+        .map(lane::ClosedRelease::as_str)
+        .map_err(|cause| cause.to_string())
+}
+
 pub(crate) fn actions_artifacts_invocation_reason(args: &[String]) -> Option<String> {
     actions_artifacts::invocation_reason(args)
 }
