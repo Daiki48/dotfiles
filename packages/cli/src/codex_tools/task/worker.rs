@@ -914,13 +914,15 @@ fn execute_verified_agent(
 const MAX_AGENT_ERROR_CHARS: usize = 300;
 
 /// 失敗したCLIの理由を1行に要約する。Claude Codeはerror結果の`result`、
-/// それ以外はstderrの最後の空でない行を使い、長さを制限する。
+/// それ以外はstderrの最後の空でない行を使い、制御文字を除いて長さを制限する。
+/// 秘密情報らしい値を含む場合は本文を残さない。
 fn agent_error(executor: Executor, stdout: &[u8], stderr: &[u8]) -> Option<String> {
     let reported = match executor {
         Executor::Claude => serde_json::from_slice::<Value>(stdout)
             .ok()
             .filter(|value| value["is_error"] == true)
-            .and_then(|value| value["result"].as_str().map(str::to_string)),
+            .and_then(|value| value["result"].as_str().map(str::to_string))
+            .filter(|result| !result.trim().is_empty()),
         _ => None,
     };
     let text = reported.or_else(|| {
@@ -930,9 +932,16 @@ fn agent_error(executor: Executor, stdout: &[u8], stderr: &[u8]) -> Option<Strin
             .find(|line| !line.trim().is_empty())
             .map(str::to_string)
     })?;
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return None;
+    }
+    if crate::codex_tools::guard::contains_secret(&line) {
+        return Some("秘密情報の可能性があるため理由の本文を省略しました".into());
     }
     let mut summary: String = line.chars().take(MAX_AGENT_ERROR_CHARS).collect();
     if line.chars().count() > MAX_AGENT_ERROR_CHARS {
@@ -1140,6 +1149,35 @@ mod tests {
             agent_error(Executor::Claude, b"not json", b"error: example\n").as_deref(),
             Some("error: example")
         );
+        // 多byte文字もchar単位で制限し、ちょうど上限なら省略記号を付けない。
+        let japanese = json!({"is_error":true,"result":"あ".repeat(1000)});
+        let summary = agent_error(
+            Executor::Claude,
+            &serde_json::to_vec(&japanese).unwrap(),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(summary.chars().count(), MAX_AGENT_ERROR_CHARS + 1);
+        assert!(summary.ends_with('…'));
+        let exact = json!({"is_error":true,"result":"あ".repeat(MAX_AGENT_ERROR_CHARS)});
+        let summary =
+            agent_error(Executor::Claude, &serde_json::to_vec(&exact).unwrap(), b"").unwrap();
+        assert_eq!(summary, "あ".repeat(MAX_AGENT_ERROR_CHARS));
+        // 空のresultではstderrを使い、制御文字は空白に置き換える。
+        let empty = json!({"is_error":true,"result":"  "});
+        assert_eq!(
+            agent_error(
+                Executor::Claude,
+                &serde_json::to_vec(&empty).unwrap(),
+                b"\x1b[31merror: example\x1b[0m\n"
+            )
+            .as_deref(),
+            Some("[31merror: example [0m")
+        );
+        // 秘密情報らしい値は本文を残さない。
+        let secret = format!("auth failed: {}{}", concat!("gh", "p_"), "A".repeat(36));
+        let summary = agent_error(Executor::Antigravity, b"", secret.as_bytes()).unwrap();
+        assert!(!summary.contains("AAAA"));
         // 成功結果のresultや空のstderrは理由にしない。
         let success = json!({"is_error":false,"result":"done"});
         assert_eq!(
