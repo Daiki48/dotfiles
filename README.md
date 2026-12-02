@@ -93,9 +93,12 @@ Everything else, including rebase, merge, cherry-pick, stash, conflict resolutio
 commands, is left to each agent's own safety model (Claude Code auto mode, Codex auto-review,
 Antigravity auto mode). Private repositories on GitHub Free cannot use Rulesets, so these local
 checks are operational guards, not a sandbox: GitHub integrations of desktop apps and programs
-that bypass the hooks are outside their reach. The global hooks chain to a repository's own
-`.git/hooks/<name>`; repositories that set their own `core.hooksPath` (for example husky) are
-covered only by the agent hooks.
+that bypass the hooks are outside their reach. Every standard client-side hook name in
+`~/.config/git/hooks` is a symlink to one dispatcher, so a repository's own `.git/hooks/<name>`
+(pre-commit, post-checkout, Git LFS hooks and so on) still runs with the same arguments and stdin.
+`reference-transaction` and `post-index-change` are not forwarded because they run on every ref or
+index update. Repositories that set their own `core.hooksPath` (for example husky) are covered only
+by the agent hooks.
 
 Git and GitHub write operations seen by the agent hooks are appended to
 `~/.local/state/agent-ops/operations.log` (mode 0600, rotated at 10 MiB to `operations.log.1`) with

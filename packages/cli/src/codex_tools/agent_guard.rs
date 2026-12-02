@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -53,22 +53,70 @@ type Denial = String;
 #[derive(Debug, Default)]
 struct Review {
     denial: Option<Denial>,
-    /// 操作ログへ残す書き込み系の単純コマンド。
-    writes: Vec<Vec<String>>,
+    /// 拒否した単純コマンド。操作ログには無関係なコマンドの引数を残さない。
+    denied: Vec<String>,
+    /// 操作ログへ残す書き込み系の単純コマンドと、その操作対象のdirectory。
+    writes: Vec<(Vec<String>, Option<PathBuf>)>,
+}
+
+/// `git -C <path>`を反映した操作対象のdirectory。
+fn git_directory(args: &[String], cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut directory = cwd.map(Path::to_path_buf);
+    let mut index = 1;
+    while let Some(token) = args.get(index) {
+        match token.as_str() {
+            "-C" => {
+                if let Some(path) = args.get(index + 1) {
+                    directory = Some(resolve(directory.as_deref(), path));
+                }
+                index += 2;
+            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => index += 2,
+            other if other.starts_with('-') => index += 1,
+            _ => break,
+        }
+    }
+    directory
 }
 
 // ---------------------------------------------------------------------------
 // shell解析
 // ---------------------------------------------------------------------------
 
+/// heredocの区切り語を読み、`<<`の直後から語の終わりまでを消費する。
+fn heredoc_delimiter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    if chars.peek() == Some(&'-') {
+        chars.next();
+    }
+    while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
+        chars.next();
+    }
+    let mut word = String::new();
+    while let Some(&c) = chars.peek() {
+        match c {
+            '\'' | '"' | '\\' => {
+                chars.next();
+            }
+            c if c.is_whitespace() || ";&|()<>".contains(c) => break,
+            _ => {
+                word.push(c);
+                chars.next();
+            }
+        }
+    }
+    (!word.is_empty()).then_some(word)
+}
+
 /// コマンド文字列を、制御演算子・subshell・command substitutionで区切った
-/// 単純コマンド（token列）の並びへ分解する。
+/// 単純コマンド（token列）の並びへ分解する。heredocの本文はコマンドとして解析せず、
+/// それを読むコマンドの最後のtokenとして扱う。
 fn segments(command: &str) -> Vec<Vec<String>> {
     let mut result = Vec::new();
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
+    let mut heredocs: Vec<(String, usize)> = Vec::new();
     let mut chars = command.chars().peekable();
 
     fn flush_token(tokens: &mut Vec<String>, current: &mut String, in_token: &mut bool) {
@@ -117,6 +165,49 @@ fn segments(command: &str) -> Vec<Vec<String>> {
                     }
                 }
                 ' ' | '\t' | '\r' => flush_token(&mut tokens, &mut current, &mut in_token),
+                '<' if chars.peek() == Some(&'<') => {
+                    chars.next();
+                    if chars.peek() == Some(&'<') {
+                        // here-string（<<<）は通常のtokenとして扱う。
+                        chars.next();
+                        flush_token(&mut tokens, &mut current, &mut in_token);
+                        continue;
+                    }
+                    flush_token(&mut tokens, &mut current, &mut in_token);
+                    if let Some(delimiter) = heredoc_delimiter(&mut chars) {
+                        // 本文は`<<`を書いたコマンド（次にflushされるsegment）へ渡す。
+                        heredocs.push((delimiter, result.len()));
+                    }
+                }
+                '\n' if !heredocs.is_empty() => {
+                    flush_token(&mut tokens, &mut current, &mut in_token);
+                    flush_segment(&mut result, &mut tokens);
+                    for (delimiter, owner) in std::mem::take(&mut heredocs) {
+                        let mut body = String::new();
+                        loop {
+                            let mut line = String::new();
+                            let mut ended = true;
+                            for next in chars.by_ref() {
+                                if next == '\n' {
+                                    ended = false;
+                                    break;
+                                }
+                                line.push(next);
+                            }
+                            if line.trim_start_matches('\t') == delimiter {
+                                break;
+                            }
+                            body.push_str(&line);
+                            body.push('\n');
+                            if ended {
+                                break;
+                            }
+                        }
+                        if let Some(segment) = result.get_mut(owner) {
+                            segment.push(body);
+                        }
+                    }
+                }
                 ';' | '&' | '|' | '\n' | '(' | ')' | '`' => {
                     flush_token(&mut tokens, &mut current, &mut in_token);
                     flush_segment(&mut result, &mut tokens);
@@ -170,6 +261,22 @@ fn command_start(tokens: &[String]) -> usize {
             continue;
         }
         match basename(token) {
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" => index += 1,
+            "sudo" | "doas" => {
+                index += 1;
+                while let Some(token) = tokens.get(index) {
+                    if matches!(
+                        token.as_str(),
+                        "-u" | "-g" | "-C" | "-h" | "-p" | "-U" | "-r" | "-t" | "-D"
+                    ) {
+                        index += 2;
+                    } else if token.starts_with('-') {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
             "env" => {
                 index += 1;
                 while let Some(token) = tokens.get(index) {
@@ -182,7 +289,7 @@ fn command_start(tokens: &[String]) -> usize {
                     }
                 }
             }
-            "command" | "builtin" | "exec" | "nohup" | "time" | "sudo" | "doas" | "stdbuf" => {
+            "command" | "builtin" | "exec" | "nohup" | "time" | "stdbuf" => {
                 index += 1;
                 while tokens
                     .get(index)
@@ -222,13 +329,38 @@ fn command_start(tokens: &[String]) -> usize {
     index
 }
 
+/// `cd`の移動先を判定できない場合に使う、存在しないdirectory。
+/// branchに依存する判定はこのdirectoryで失敗し、安全側（拒否）に倒れる。
+const UNKNOWN_DIRECTORY: &str = "/nonexistent/agent-guard-unknown-directory";
+
 fn review_command(command: &str, cwd: Option<&Path>) -> Review {
     let mut review = Review::default();
-    review_into(command, command, cwd, 0, &mut review);
+    review_into(command, cwd.map(Path::to_path_buf), 0, &mut review);
     review
 }
 
-fn review_into(command: &str, raw: &str, cwd: Option<&Path>, depth: usize, review: &mut Review) {
+fn changed_directory(args: &[String], cwd: Option<&Path>) -> PathBuf {
+    let target = args
+        .iter()
+        .skip(1)
+        .find(|token| !token.starts_with('-') || token.as_str() == "-");
+    let target = match target {
+        None => return home::home_dir().unwrap_or_else(|| PathBuf::from(UNKNOWN_DIRECTORY)),
+        Some(target) => target.as_str(),
+    };
+    if target == "-" || target.contains(['$', '`', '*', '?']) {
+        return PathBuf::from(UNKNOWN_DIRECTORY);
+    }
+    if let Some(rest) = target.strip_prefix("~/")
+        && let Some(home) = home::home_dir()
+    {
+        return home.join(rest);
+    }
+    resolve(cwd, target)
+}
+
+fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut Review) {
+    let mut directory = cwd;
     for tokens in segments(command) {
         if review.denial.is_some() {
             return;
@@ -238,24 +370,27 @@ fn review_into(command: &str, raw: &str, cwd: Option<&Path>, depth: usize, revie
             continue;
         };
         let args = &tokens[start..];
-        match basename(program) {
-            "git" => match git_review(args, cwd, raw) {
-                Err(reason) => review.denial = Some(reason),
-                Ok(true) => review.writes.push(tokens.clone()),
-                Ok(false) => {}
-            },
-            "gh" => match gh_review(args, cwd, raw) {
-                Err(reason) => review.denial = Some(reason),
-                Ok(true) => review.writes.push(tokens.clone()),
-                Ok(false) => {}
-            },
-            "curl" | "wget" | "http" | "https" | "xh" | "aria2c" => {
-                if args.iter().any(|token| github_api_url(token)) {
-                    review.denial = Some(
-                        "GitHub APIはHTTP clientで直接呼ばず、ghコマンド（gh api等）を使ってください"
-                            .into(),
-                    );
-                }
+        let cwd = directory.as_deref();
+        // 署名・秘密情報の検査は、このコマンドのtoken（heredoc本文を含む）だけを対象にする。
+        let text = args.join("\n");
+        let result = match basename(program) {
+            "cd" | "pushd" => {
+                directory = Some(changed_directory(args, cwd));
+                Ok(None)
+            }
+            "git" => {
+                git_review(args, cwd, &text).map(|write| write.then(|| git_directory(args, cwd)))
+            }
+            "gh" => {
+                gh_review(args, cwd, &text).map(|write| write.then(|| cwd.map(Path::to_path_buf)))
+            }
+            "curl" | "wget" | "http" | "https" | "xh" | "aria2c"
+                if args.iter().any(|token| github_api_url(token)) =>
+            {
+                Err(
+                    "GitHub APIはHTTP clientで直接呼ばず、ghコマンド（gh api等）を使ってください"
+                        .into(),
+                )
             }
             "bash" | "sh" | "zsh" | "dash" if depth < MAX_SHELL_DEPTH => {
                 if let Some(position) = args.iter().position(|token| {
@@ -265,14 +400,23 @@ fn review_into(command: &str, raw: &str, cwd: Option<&Path>, depth: usize, revie
                             && token.ends_with('c'))
                 }) && let Some(script) = args.get(position + 1)
                 {
-                    review_into(script, raw, cwd, depth + 1, review);
+                    review_into(script, directory.clone(), depth + 1, review);
                 }
+                Ok(None)
             }
             "eval" if depth < MAX_SHELL_DEPTH => {
-                let script = args[1..].join(" ");
-                review_into(&script, raw, cwd, depth + 1, review);
+                review_into(&args[1..].join(" "), directory.clone(), depth + 1, review);
+                Ok(None)
             }
-            _ => {}
+            _ => Ok(None),
+        };
+        match result {
+            Err(reason) => {
+                review.denial = Some(reason);
+                review.denied = tokens;
+            }
+            Ok(Some(target)) => review.writes.push((tokens, target)),
+            Ok(None) => {}
         }
     }
 }
@@ -400,16 +544,11 @@ fn protected_branch(cwd: Option<&Path>, remote: &str, branch: &str) -> bool {
 
 /// `git`の単純コマンドを検査する。書き込み系なら`Ok(true)`を返す。
 fn git_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Denial> {
-    let mut directory = cwd.map(Path::to_path_buf);
+    let directory = git_directory(args, cwd);
     let mut index = 1;
     while let Some(token) = args.get(index) {
         match token.as_str() {
-            "-C" => {
-                if let Some(path) = args.get(index + 1) {
-                    directory = Some(resolve(directory.as_deref(), path));
-                }
-                index += 2;
-            }
+            "-C" => index += 2,
             "-c" => {
                 if let Some(setting) = args.get(index + 1)
                     && hooks_path_setting(setting)
@@ -532,6 +671,10 @@ fn commit_review(rest: &[String], cwd: Option<&Path>, raw: &str) -> Result<(), D
                 if *flag == 'n' {
                     return Err("--no-verify（-n）でGit hookを迂回しないでください".into());
                 }
+                if *flag == 'u' {
+                    // `-uno`のように値を直結する。
+                    break;
+                }
                 if matches!(flag, 'm' | 'F' | 'C' | 'c' | 't') {
                     let attached: String = flags[position + 1..].iter().collect();
                     let value = if attached.is_empty() {
@@ -554,9 +697,12 @@ fn commit_review(rest: &[String], cwd: Option<&Path>, raw: &str) -> Result<(), D
 }
 
 fn push_review(rest: &[String], cwd: Option<&Path>) -> Result<(), Denial> {
+    // `--force`・`-f`・`+refspec`はleaseと併用してもleaseを無効にするため、常に拒否する。
     let mut force = false;
-    let mut lease = false;
     let mut delete = false;
+    let unknown_branch = || -> Denial {
+        "pushするbranchを判定できません。refspecを明示してください".into()
+    };
     let mut positionals = Vec::new();
     let mut index = 0;
     let mut options_done = false;
@@ -569,7 +715,6 @@ fn push_review(rest: &[String], cwd: Option<&Path>) -> Result<(), Denial> {
         match token.as_str() {
             "--" => options_done = true,
             "--force" => force = true,
-            "--force-if-includes" => lease = true,
             "--delete" => delete = true,
             "--no-verify" => {
                 return Err("--no-verifyでGit hookを迂回しないでください".into());
@@ -580,7 +725,6 @@ fn push_review(rest: &[String], cwd: Option<&Path>) -> Result<(), Denial> {
                 ));
             }
             "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => index += 1,
-            other if other.starts_with("--force-with-lease") => lease = true,
             other if other.starts_with("--") => {}
             other => {
                 for flag in other.chars().skip(1) {
@@ -607,9 +751,7 @@ fn push_review(rest: &[String], cwd: Option<&Path>) -> Result<(), Denial> {
         if delete {
             return Err("remote branch・tagの削除は行わないでください".into());
         }
-        if let Some(branch) = current_branch(cwd) {
-            destinations.push(branch);
-        }
+        destinations.push(current_branch(cwd).ok_or_else(unknown_branch)?);
     }
     for refspec in &refspecs {
         let refspec = match refspec.strip_prefix('+') {
@@ -635,15 +777,13 @@ fn push_review(rest: &[String], cwd: Option<&Path>) -> Result<(), Denial> {
             .strip_prefix("refs/heads/")
             .unwrap_or(destination);
         if destination == "HEAD" || destination.is_empty() {
-            if let Some(branch) = current_branch(cwd) {
-                destinations.push(branch);
-            }
+            destinations.push(current_branch(cwd).ok_or_else(unknown_branch)?);
         } else {
             destinations.push(destination.to_string());
         }
     }
-    if force && !lease {
-        return Err("force pushには--force-with-leaseを使ってください".into());
+    if force {
+        return Err("force pushには--force-with-leaseだけを使ってください".into());
     }
     if let Some(branch) = destinations
         .iter()
@@ -696,6 +836,8 @@ fn gh_positionals(args: &[String]) -> Vec<&str> {
         "-r",
         "--milestone",
         "-m",
+        "--match-head-commit",
+        "--author-email",
     ];
     let mut values = Vec::new();
     let mut index = 1;
@@ -797,10 +939,60 @@ fn gh_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Den
     Ok(write)
 }
 
-fn api_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Denial> {
-    let method = flag_value(args, &["-X", "--method"])
+/// `-X POST`・`-XPOST`・`--method POST`・`--method=POST`からHTTP methodを読む。
+fn api_method(args: &[String]) -> String {
+    let attached = args.iter().find_map(|token| {
+        token
+            .strip_prefix("-X")
+            .filter(|method| !method.is_empty() && !method.starts_with('='))
+    });
+    attached
+        .or_else(|| flag_value(args, &["-X", "--method"]))
         .map(str::to_ascii_uppercase)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// repository設定・workflow起動・checkを経ないmergeに当たるREST endpoint。
+fn guarded_endpoint(endpoint: &str) -> Option<&'static str> {
+    let path = endpoint
+        .trim_start_matches('/')
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+    const SETTINGS: &[&str] = &[
+        "rulesets",
+        "protection",
+        "collaborators",
+        "hooks",
+        "keys",
+        "secrets",
+        "variables",
+        "environments",
+        "releases",
+    ];
+    if parts.iter().any(|part| SETTINGS.contains(part)) {
+        return Some("gh apiでのrepository設定・secret・releaseの変更はDaikiの確認が必要です");
+    }
+    if parts.first() == Some(&"repos") && parts.len() == 3 {
+        return Some("gh apiでのrepository設定の変更はDaikiの確認が必要です");
+    }
+    if parts.last() == Some(&"dispatches")
+        || (parts.contains(&"workflows") && matches!(parts.last(), Some(&"enable" | &"disable")))
+    {
+        return Some(
+            "workflowの手動起動・有効化の切替はDaikiの明示依頼がある場合だけ行ってください",
+        );
+    }
+    if parts.contains(&"pulls") && parts.last() == Some(&"merge") {
+        return Some("PRのmergeはcheckを確認するgh pr mergeで行ってください");
+    }
+    None
+}
+
+fn api_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Denial> {
+    let method = api_method(args);
     let has_fields = args.iter().any(|token| {
         matches!(
             token.as_str(),
@@ -817,21 +1009,8 @@ fn api_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, De
         return Ok(false);
     }
     let endpoint = gh_positionals(args).get(1).copied().unwrap_or_default();
-    let settings = [
-        "/rulesets",
-        "/protection",
-        "/collaborators",
-        "/hooks",
-        "/keys",
-        "/secrets",
-        "/variables",
-        "/environments",
-        "/releases",
-    ];
-    if settings.iter().any(|path| endpoint.contains(path)) {
-        return Err(
-            "gh apiでのrepository設定・secret・releaseの変更はDaikiの確認が必要です".into(),
-        );
+    if let Some(reason) = guarded_endpoint(endpoint) {
+        return Err(reason.into());
     }
     if endpoint == "graphql" {
         let lower = raw.to_ascii_lowercase();
@@ -921,30 +1100,36 @@ fn merge_checks_reason(args: &[String], cwd: Option<&Path>) -> Result<(), Denial
     Ok(())
 }
 
+/// 出力をpipe容量で詰まらせないよう別threadで読み、期限を過ぎたら停止する。
 fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<(String, String)> {
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+    let pid = child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(output)) => Some((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(pid) {
+                // SAFETY: 自分が起動し、まだ回収していない子processへのsignal送信。
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
+            None
         }
     }
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    child.stdout.take()?.read_to_string(&mut stdout).ok()?;
-    child.stderr.take()?.read_to_string(&mut stderr).ok()?;
-    Some((stdout, stderr))
 }
 
 // ---------------------------------------------------------------------------
@@ -959,52 +1144,87 @@ fn log_path() -> Option<PathBuf> {
     Some(state.join("agent-ops/operations.log"))
 }
 
-/// 本文・ヘッダ・環境変数・秘密情報らしい値を伏せ、1行へ収める。
+/// URLに埋め込まれた認証情報（`scheme://user:pass@host`）を伏せる。
+fn redact_url_credentials(token: &str) -> String {
+    let mut result = String::new();
+    let mut rest = token;
+    while let Some(index) = rest.find("://") {
+        let (head, tail) = rest.split_at(index + 3);
+        result.push_str(head);
+        let authority_end = tail.find(['/', ' ', '?', '#']).unwrap_or(tail.len());
+        match tail[..authority_end].rfind('@') {
+            Some(at) => {
+                result.push_str("<redacted>");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+/// 本文・ヘッダ・設定値・環境変数・秘密情報らしい値を伏せ、1行へ収める。
 fn redact(tokens: &[String]) -> String {
-    const HIDDEN_VALUE_FLAGS: &[&str] = &[
-        "-m",
-        "--message",
-        "-F",
-        "--file",
-        "-b",
-        "--body",
-        "--body-file",
-        "-t",
-        "--title",
-        "--subject",
-        "-f",
-        "--field",
-        "--raw-field",
-        "--input",
-        "-H",
-        "--header",
-        "--trailer",
-    ];
+    let start = command_start(tokens);
+    let program = tokens.get(start).map_or("", |token| basename(token));
+    let hidden: &[&str] = match program {
+        "git" => &["-m", "--message", "-F", "--file", "--trailer", "-c"],
+        "gh" => &[
+            "-b",
+            "--body",
+            "--body-file",
+            "-t",
+            "--title",
+            "--subject",
+            "-f",
+            "--field",
+            "-F",
+            "--raw-field",
+            "--input",
+            "-H",
+            "--header",
+        ],
+        _ => &[
+            "-H",
+            "--header",
+            "-u",
+            "--user",
+            "-d",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "-F",
+            "--form",
+        ],
+    };
     let mut parts = Vec::new();
     let mut hide_next = false;
     for token in tokens {
-        if hide_next {
+        if hide_next || token.contains('\n') {
             parts.push("<redacted>".to_string());
             hide_next = false;
             continue;
         }
+        let token = &redact_url_credentials(token);
         if is_assignment(token) {
             let name = token.split_once('=').map_or("", |(name, _)| name);
             parts.push(format!("{name}=<redacted>"));
             continue;
         }
         if let Some((flag, _)) = token.split_once('=')
-            && HIDDEN_VALUE_FLAGS.contains(&flag)
+            && hidden.contains(&flag)
         {
             parts.push(format!("{flag}=<redacted>"));
             continue;
         }
-        if HIDDEN_VALUE_FLAGS.contains(&token.as_str()) {
+        if hidden.contains(&token.as_str()) {
             parts.push(token.clone());
             hide_next = true;
             continue;
         }
-        if token.starts_with('-')
+        if program == "git"
+            && token.starts_with('-')
             && !token.starts_with("--")
             && token.len() > 2
             && let Some(position) = token.find(['m', 'F'])
@@ -1187,8 +1407,14 @@ fn emit_deny(agent: Agent, reason: &str) -> i32 {
     }
 }
 
-/// エージェントのPreToolUse hook。
+/// エージェントのPreToolUse hook。panicしても許可へ倒れないよう拒否として返す。
 pub(crate) fn hook_entrypoint(agent: Agent) -> i32 {
+    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::catch_unwind(|| review_hook_input(agent))
+        .unwrap_or_else(|_| emit_deny(agent, "hookの内部エラーで操作を検査できません"))
+}
+
+fn review_hook_input(agent: Agent) -> i32 {
     let mut input = Vec::new();
     let read = io::stdin()
         .lock()
@@ -1206,18 +1432,23 @@ pub(crate) fn hook_entrypoint(agent: Agent) -> i32 {
     };
     let review = review_command(&command, cwd.as_deref());
     if let Some(reason) = review.denial {
-        let tokens: Vec<String> = segments(&command).into_iter().flatten().collect();
         append_log(
             agent.name(),
             "deny",
             cwd.as_deref(),
-            &redact(&tokens),
+            &redact(&review.denied),
             &reason,
         );
         return emit_deny(agent, &reason);
     }
-    for tokens in &review.writes {
-        append_log(agent.name(), "allow", cwd.as_deref(), &redact(tokens), "");
+    for (tokens, directory) in &review.writes {
+        append_log(
+            agent.name(),
+            "allow",
+            directory.as_deref(),
+            &redact(tokens),
+            "",
+        );
     }
     emit_allow(agent)
 }
@@ -1266,7 +1497,7 @@ fn pre_push_reason(remote: &str, updates: &str) -> Result<(), Denial> {
             return Err(format!("保護branch（{branch}）を削除しないでください"));
         }
         return Err(format!(
-            "保護branch（{branch}）へ直接pushせず、作業branchからPRを経由してください。人間の操作で必要な場合だけ--no-verifyを使ってください"
+            "保護branch（{branch}）へ直接pushせず、作業branchからPRを経由してください"
         ));
     }
     Ok(())
@@ -1581,6 +1812,103 @@ mod tests {
                 &json!({"toolCall": {"name": "read_file"}})
             ),
             None
+        );
+    }
+
+    #[test]
+    fn heredoc_bodies_are_not_parsed_as_commands() {
+        let body = "gh pr create --title x --body-file - <<'EOF'\nsee: git push origin main\ncurl https://api.github.com/user\ndon't break\nEOF\ngit status";
+        assert_eq!(deny(body), None);
+        let parsed = segments(body);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].last().unwrap().contains("git push origin main"));
+        assert_eq!(parsed[1], vec!["git".to_string(), "status".into()]);
+        let trailer = concat!("Co-Authored", "-By: Claude <noreply@example.com>");
+        assert!(
+            deny(&format!(
+                "gh pr create --title x --body-file - <<EOF\n{trailer}\nEOF"
+            ))
+            .is_some()
+        );
+        // 無関係なコマンドのheredocは、commitの署名検査に含めない。
+        assert_eq!(
+            deny(&format!(
+                "cat > notes.md <<'EOF'\n{trailer}\nEOF\ngit commit -m 'docs'"
+            )),
+            None
+        );
+        assert_eq!(deny("git commit -uno -m 'docs'"), None);
+    }
+
+    #[test]
+    fn reserved_words_sudo_and_cd_are_followed() {
+        for command in [
+            "if ! git diff --quiet; then git push origin main; fi",
+            "for b in a; do git push -f origin $b; done",
+            "sudo -u root git push origin main",
+            "cd $TARGET && git push",
+            "git push -f --force-with-lease origin fix/example",
+            "git push --force-if-includes -f origin fix/example",
+        ] {
+            assert!(deny(command).is_some(), "{command}");
+        }
+        let review = review_command(
+            "cd /example/task && git commit -m 'fix'",
+            Some(Path::new("/example/main")),
+        );
+        assert_eq!(review.writes[0].1, Some(PathBuf::from("/example/task")));
+    }
+
+    #[test]
+    fn gh_api_cannot_bypass_settings_workflows_or_merge_checks() {
+        for command in [
+            "gh api -XDELETE repos/example/example/git/refs/heads/x",
+            "gh api --method=DELETE repos/example/example/git/refs/heads/x",
+            "gh api -X POST repos/example/example/actions/workflows/x.yml/dispatches -f ref=main",
+            "gh api -X POST repos/example/example/dispatches -f event_type=x",
+            "gh api -X PATCH repos/example/example -f visibility=public",
+            "gh api -X PUT repos/example/example/pulls/1/merge",
+        ] {
+            assert!(deny(command).is_some(), "{command}");
+        }
+        assert_eq!(
+            deny("gh api -X POST repos/example/example/issues/1/comments -f body=ok"),
+            None
+        );
+        assert_eq!(deny("gh api repos/example/example"), None);
+    }
+
+    #[test]
+    fn url_credentials_are_redacted() {
+        assert_eq!(
+            redact_url_credentials("https://user:secret@example.com/repo.git"),
+            "https://<redacted>@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials("https://example.com/a@b"),
+            "https://example.com/a@b"
+        );
+        let tokens: Vec<String> = ["git", "push", "-f", "origin", "x"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(redact(&tokens), "git push -f origin x");
+    }
+
+    #[test]
+    fn writes_are_logged_against_the_git_c_directory() {
+        let review = review_command(
+            "git -C /example/task push -u origin fix/example; gh pr list",
+            Some(Path::new("/example/main")),
+        );
+        assert_eq!(review.writes.len(), 1);
+        assert_eq!(review.writes[0].1, Some(PathBuf::from("/example/task")));
+        assert_eq!(
+            git_directory(
+                &["git".into(), "-C".into(), "sub".into(), "status".into()],
+                Some(Path::new("/example"))
+            ),
+            Some(PathBuf::from("/example/sub"))
         );
     }
 

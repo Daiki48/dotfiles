@@ -1,12 +1,1 @@
-#!/bin/sh
-# dotfiles管理のglobal hook。保護branch（main等）への直接pushと削除を拒否し、
-# repository固有の.git/hooks/pre-pushがあれば引き継ぐ。
-# 人間の操作で必要な場合だけ`git push --no-verify`で迂回できる。
-guard="$HOME/.codex/hooks/block-git-write"
-if [ -x "$guard" ]; then
-  exec "$guard" --git-hook pre-push "$@"
-fi
-hook="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push"
-if [ -x "$hook" ]; then
-  exec "$hook" "$@"
-fi
+agent-hook

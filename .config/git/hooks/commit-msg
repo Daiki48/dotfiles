@@ -1,11 +1,1 @@
-#!/bin/sh
-# dotfiles管理のglobal hook。AIの署名・生成表記を含むcommit messageを拒否し、
-# repository固有の.git/hooks/commit-msgがあれば引き継ぐ。
-guard="$HOME/.codex/hooks/block-git-write"
-if [ -x "$guard" ]; then
-  exec "$guard" --git-hook commit-msg "$@"
-fi
-hook="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/commit-msg"
-if [ -x "$hook" ]; then
-  exec "$hook" "$@"
-fi
+agent-hook
