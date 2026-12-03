@@ -49,7 +49,7 @@ WebSearch で一次ソースを確認し、根拠を明記すること。
 ## ファクトチェック結果
 
 **対象**: <ドキュメント名>
-**チェック者**: Claude Opus 4.6 + Claude Sonnet 4.5
+**チェック者**: Claude Opus + Claude Sonnet
 
 ### 要修正
 | # | セクション | 内容 | 根拠 |
