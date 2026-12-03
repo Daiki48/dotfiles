@@ -2,7 +2,7 @@
 name: codex-reviewer
 description: >
   Codex (GPT) を使った独立コードレビューエージェント。
-  Claude の code-reviewer (Sonnet) とは異なるモデルファミリーの視点でレビューを行い、
+  Claude の code-reviewer (Opus) とは異なるモデルファミリーの視点でレビューを行い、
   2者合意プロセスの代替レビュワーとして、または3者レビューの追加視点として活用する。
 tools:
   - mcp__codex__codex
