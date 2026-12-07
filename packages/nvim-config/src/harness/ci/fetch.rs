@@ -1,0 +1,180 @@
+//! `gh`と`git`を別スレッドで実行し、結果を返す。Neovim APIには触れない。
+
+use std::path::Path;
+use std::process::Command;
+
+use super::model::{Job, JobsResponse, Run, RunsResponse, parse_http};
+
+/// 一覧に表示するrunの件数。
+const RUN_LIMIT: usize = 5;
+
+/// ETag付きの取得結果。
+#[derive(Debug)]
+pub enum Fetched<T> {
+    /// 304。前回の値をそのまま使う。
+    NotModified,
+    Body {
+        etag: Option<String>,
+        value: T,
+    },
+}
+
+/// メインスレッドへ返す結果。
+#[derive(Debug)]
+pub enum Response {
+    Runs {
+        branch: Result<String, String>,
+        result: Result<Fetched<Vec<Run>>, String>,
+    },
+    Jobs {
+        run: u64,
+        result: Result<Fetched<Vec<Job>>, String>,
+    },
+    Log {
+        job: u64,
+        result: Result<String, String>,
+    },
+    Rate(Option<(u64, u64)>),
+}
+
+fn run(cwd: &Path, program: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|err| format!("{program}を実行できません: {err}"))
+}
+
+fn first_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("不明なエラー")
+        .to_string()
+}
+
+/// 今のbranch名。detached HEADでは`HEAD`になる。
+pub fn current_branch(cwd: &Path) -> Result<String, String> {
+    let output = run(cwd, "git", &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if !output.status.success() {
+        return Err("gitリポジトリではありません".to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `gh api -i`をETag付きで呼ぶ。304なら`NotModified`を返す。
+fn api_json<T, F>(
+    cwd: &Path,
+    path: &str,
+    etag: Option<&str>,
+    parse: F,
+) -> Result<Fetched<T>, String>
+where
+    F: FnOnce(&str) -> Result<T, String>,
+{
+    let header = etag.map(|e| format!("If-None-Match: {e}"));
+    let mut args = vec!["api", "-i"];
+    if let Some(header) = header.as_deref() {
+        args.extend(["-H", header]);
+    }
+    args.push(path);
+    let output = run(cwd, "gh", &args)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match parse_http(&stdout) {
+        Some((304, _, _)) => Ok(Fetched::NotModified),
+        Some((200..=299, etag, body)) => Ok(Fetched::Body {
+            etag,
+            value: parse(body)?,
+        }),
+        Some((status, _, _)) => Err(format!("HTTP {status}: {}", first_line(&output.stderr))),
+        None => Err(first_line(&output.stderr)),
+    }
+}
+
+/// branchの文字をURLのquery用に符号化する。
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub fn runs(cwd: &Path, branch: &str, etag: Option<&str>) -> Result<Fetched<Vec<Run>>, String> {
+    let path = format!(
+        "repos/{{owner}}/{{repo}}/actions/runs?branch={}&per_page={RUN_LIMIT}",
+        encode_query(branch)
+    );
+    api_json(cwd, &path, etag, |body| {
+        serde_json::from_str::<RunsResponse>(body)
+            .map(|r| r.workflow_runs)
+            .map_err(|err| format!("応答を解釈できません: {err}"))
+    })
+}
+
+pub fn jobs(cwd: &Path, run: u64, etag: Option<&str>) -> Result<Fetched<Vec<Job>>, String> {
+    let path = format!("repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs?per_page=100");
+    api_json(cwd, &path, etag, |body| {
+        serde_json::from_str::<JobsResponse>(body)
+            .map(|r| r.jobs)
+            .map_err(|err| format!("応答を解釈できません: {err}"))
+    })
+}
+
+/// jobの生ログ。ログにはエスケープシーケンスが含まれるため、`gh`の表示拒否を解除して受け取る。
+pub fn log(cwd: &Path, job: u64) -> Result<String, String> {
+    let path = format!("repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs");
+    let output = run(cwd, "gh", &["api", "--allow-escape-sequences", &path])?;
+    if !output.status.success() {
+        return Err(first_line(&output.stderr));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 残りのAPI回数。`rate_limit`は回数を消費しない。
+pub fn rate(cwd: &Path) -> Option<(u64, u64)> {
+    let output = run(
+        cwd,
+        "gh",
+        &[
+            "api",
+            "rate_limit",
+            "--jq",
+            r#".resources.core | "\(.remaining) \(.limit)""#,
+        ],
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (remaining, limit) = text.trim().split_once(' ')?;
+    Some((remaining.parse().ok()?, limit.parse().ok()?))
+}
+
+/// 対象branchの指定。
+#[derive(Debug, Clone)]
+pub enum Target {
+    Current,
+    Main,
+}
+
+pub fn resolve_branch(cwd: &Path, target: &Target) -> Result<String, String> {
+    match target {
+        Target::Current => current_branch(cwd),
+        Target::Main => current_branch(cwd).map(|_| "main".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_query_keeps_branch_slashes_and_escapes_specials() {
+        assert_eq!(encode_query("feat/x-1_a.b"), "feat/x-1_a.b");
+        assert_eq!(encode_query("a&b#c"), "a%26b%23c");
+    }
+}
