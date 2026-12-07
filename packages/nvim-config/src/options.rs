@@ -1,4 +1,4 @@
-use nvim_oxi::api::opts::{EchoOpts, ExecOpts};
+use nvim_oxi::api::opts::ExecOpts;
 use nvim_oxi::conversion::ToObject;
 use nvim_oxi::{Array, Dictionary, Function, Object};
 use nvim_oxi::{
@@ -59,9 +59,10 @@ pub fn setup() -> Result<()> {
 fn setup_wsl_clipboard() -> Result<()> {
     if api::call_function::<_, i64>("has", ("wsl",))? == 1 {
         if api::call_function::<_, i64>("executable", ("wl-copy",))? == 0 {
-            let msg = "wl-clipboard not found, clipboard integration won't work";
-            let chunks: [(String, Option<String>); 1] = [(msg.to_string(), None)];
-            api::echo(chunks, true, &EchoOpts::builder().build())?;
+            // Neovim 0.12で`nvim_echo`の引数構造体の配置が変わり、nvim-oxi 0.6の`EchoOpts`を
+            // 渡すとNeovimが異常終了する。配置が変わっていない`nvim_exec2`で表示する。
+            let msg = r#"echohl WarningMsg | echomsg "wl-clipboard not found, clipboard integration won't work" | echohl None"#;
+            api::exec2(msg, &ExecOpts::builder().build())?;
         } else {
             let copy_plus = "wl-copy --foreground --type text/plain";
             let copy_star = "wl-copy --foreground --primary --type text/plain";
