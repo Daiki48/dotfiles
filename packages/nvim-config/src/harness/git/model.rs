@@ -1,7 +1,7 @@
 //! Git欄のデータ型、`git`・`df`出力の解析、表示ロジック。Neovim APIに依存しないためunit testで検証する。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::harness::ci::model::format_duration;
 
@@ -28,13 +28,52 @@ pub enum Area {
     Conflict,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub area: Area,
     /// `M`・`A`・`D`・`R`などの記号。
     pub code: char,
     /// リポジトリ直下からの相対path。
     pub path: String,
+    /// rename・copyの元のpath。
+    pub orig: Option<String>,
+}
+
+/// diffの片側に置く内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Side {
+    /// 存在しない（追加・削除の反対側）。
+    Empty,
+    /// `git show`で取り出す版（`HEAD:path`や`:path`）。
+    Rev(String),
+    /// 作業ツリーの実ファイル（編集できる）。
+    File(PathBuf),
+}
+
+/// 変更の左右（変更前・変更後）。diffにできない場合は`None`。
+pub fn diff_sides(root: &Path, change: &Change) -> Option<(Side, Side)> {
+    let path = &change.path;
+    match change.area {
+        Area::Staged => {
+            let before = match change.code {
+                'A' => Side::Empty,
+                _ => Side::Rev(format!("HEAD:{}", change.orig.as_deref().unwrap_or(path))),
+            };
+            let after = match change.code {
+                'D' => Side::Empty,
+                _ => Side::Rev(format!(":{path}")),
+            };
+            Some((before, after))
+        }
+        Area::Unstaged => {
+            let after = match change.code {
+                'D' => Side::Empty,
+                _ => Side::File(root.join(path)),
+            };
+            Some((Side::Rev(format!(":{path}")), after))
+        }
+        Area::Untracked | Area::Conflict => None,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -100,14 +139,20 @@ pub struct GitLine {
     pub section: Option<Section>,
     /// `h`で畳む親の欄。
     pub parent: Option<Section>,
-    /// `<CR>`で開くファイル。
+    /// `e`で開くファイル。
     pub file: Option<PathBuf>,
+    /// `<CR>`でdiffを表示する変更。
+    pub change: Option<Change>,
+    /// `<CR>`で内容を表示するcommit。
+    pub commit: Option<String>,
 }
 
 const EMPTY: GitLine = GitLine {
     section: None,
     parent: None,
     file: None,
+    change: None,
+    commit: None,
 };
 
 /// `git status --porcelain=v2 --branch`を解析する。
@@ -147,6 +192,7 @@ pub fn parse_status(text: &str) -> Status {
                         area: Area::Conflict,
                         code: 'U',
                         path: path.to_string(),
+                        orig: None,
                     });
                 }
                 continue;
@@ -156,6 +202,7 @@ pub fn parse_status(text: &str) -> Status {
                     area: Area::Untracked,
                     code: '?',
                     path: rest.to_string(),
+                    orig: None,
                 });
                 continue;
             }
@@ -164,7 +211,9 @@ pub fn parse_status(text: &str) -> Status {
         let (Some(xy), Some(path)) = (entry.first(), entry.last()) else {
             continue;
         };
-        let path = path.split('\t').next().unwrap_or(path).to_string();
+        let mut parts = path.splitn(2, '\t');
+        let path = parts.next().unwrap_or(path).to_string();
+        let orig = parts.next().map(str::to_string);
         let mut codes = xy.chars();
         let (x, y) = (codes.next().unwrap_or('.'), codes.next().unwrap_or('.'));
         if x != '.' {
@@ -172,6 +221,7 @@ pub fn parse_status(text: &str) -> Status {
                 area: Area::Staged,
                 code: x,
                 path: path.clone(),
+                orig: orig.clone(),
             });
         }
         if y != '.' {
@@ -179,6 +229,7 @@ pub fn parse_status(text: &str) -> Status {
                 area: Area::Unstaged,
                 code: y,
                 path,
+                orig,
             });
         }
     }
@@ -361,6 +412,7 @@ pub fn render(
                 format!("      {area} {}  {}", change.code, change.path),
                 GitLine {
                     file: Some(snapshot.root.join(&change.path)),
+                    change: Some(change.clone()),
                     ..child.clone()
                 },
             ));
@@ -398,6 +450,7 @@ pub fn render(
                 text,
                 GitLine {
                     parent: Some(Section::Log),
+                    commit: Some(commit.sha.clone()),
                     ..EMPTY
                 },
             ));
@@ -508,12 +561,54 @@ mod tests {
                 .any(|c| c.path == "dir/with space.txt")
         );
         assert!(
-            status
-                .changes
-                .iter()
-                .any(|c| c.path == "new.rs" && c.code == 'R')
+            status.changes.iter().any(|c| c.path == "new.rs"
+                && c.code == 'R'
+                && c.orig.as_deref() == Some("old.rs"))
         );
         assert!(status.changes.iter().any(|c| c.path == "conflict.rs"));
+    }
+
+    #[test]
+    fn diff_sides_choose_versions_by_area_and_code() {
+        let root = Path::new("/r");
+        let change = |area, code, orig: Option<&str>| Change {
+            area,
+            code,
+            path: "src/a.rs".to_string(),
+            orig: orig.map(str::to_string),
+        };
+        assert_eq!(
+            diff_sides(root, &change(Area::Staged, 'M', None)),
+            Some((
+                Side::Rev("HEAD:src/a.rs".to_string()),
+                Side::Rev(":src/a.rs".to_string())
+            ))
+        );
+        assert_eq!(
+            diff_sides(root, &change(Area::Staged, 'A', None)),
+            Some((Side::Empty, Side::Rev(":src/a.rs".to_string())))
+        );
+        assert_eq!(
+            diff_sides(root, &change(Area::Staged, 'R', Some("old.rs"))).map(|s| s.0),
+            Some(Side::Rev("HEAD:old.rs".to_string()))
+        );
+        assert_eq!(
+            diff_sides(root, &change(Area::Staged, 'D', None)).map(|s| s.1),
+            Some(Side::Empty)
+        );
+        assert_eq!(
+            diff_sides(root, &change(Area::Unstaged, 'M', None)),
+            Some((
+                Side::Rev(":src/a.rs".to_string()),
+                Side::File(PathBuf::from("/r/src/a.rs"))
+            ))
+        );
+        assert_eq!(
+            diff_sides(root, &change(Area::Unstaged, 'D', None)).map(|s| s.1),
+            Some(Side::Empty)
+        );
+        assert_eq!(diff_sides(root, &change(Area::Untracked, '?', None)), None);
+        assert_eq!(diff_sides(root, &change(Area::Conflict, 'U', None)), None);
     }
 
     #[test]
