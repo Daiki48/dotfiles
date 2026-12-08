@@ -1,4 +1,4 @@
-use nvim_oxi::{Dictionary, Function, Result};
+use nvim_oxi::{Dictionary, Function, Object, Result};
 
 mod harness;
 mod keymaps;
@@ -15,13 +15,26 @@ fn nvim_config() -> Result<Dictionary> {
         Ok(())
     };
     Ok(Dictionary::from_iter([
-        ("setup", Function::<(), ()>::from_fn(setup)),
+        ("setup", Object::from(Function::<(), ()>::from_fn(setup))),
         (
             "harness_refresh",
-            Function::<(), ()>::from_fn(|()| {
+            Object::from(Function::<(), ()>::from_fn(|()| {
                 harness::refresh();
                 Ok::<_, nvim_oxi::Error>(())
-            }),
+            })),
+        ),
+        (
+            "harness_winbar",
+            Object::from(Function::<(), String>::from_fn(|()| {
+                Ok::<_, nvim_oxi::Error>(harness::winbar())
+            })),
+        ),
+        (
+            "harness_winbar_attach",
+            Object::from(Function::<(), ()>::from_fn(|()| {
+                harness::winbar_attach();
+                Ok::<_, nvim_oxi::Error>(())
+            })),
         ),
     ]))
 }
