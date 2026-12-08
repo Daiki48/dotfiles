@@ -3,6 +3,7 @@
 
 mod agents;
 mod ci;
+mod diff;
 mod git;
 mod sessions;
 
@@ -37,7 +38,7 @@ struct State {
     actions: Vec<Option<Action>>,
 }
 
-const HELP: &str = "<CR>/l 開く  h 閉じる  o ログ全文  m main切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m main切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
 
 /// エージェントのterminalに付けるwinbar。描画のたびにRust側の`harness_winbar`を呼ぶ。
 const WINBAR: &str = "%{%v:lua.require'nvim_config'.harness_winbar()%}";
@@ -170,6 +171,7 @@ fn create_buffer() -> Result<Buffer> {
     buf.set_keymap(Mode::Normal, "l", "", &keymap_opts(expand))?;
     buf.set_keymap(Mode::Normal, "h", "", &keymap_opts(collapse))?;
     buf.set_keymap(Mode::Normal, "o", "", &keymap_opts(open_full_log))?;
+    buf.set_keymap(Mode::Normal, "e", "", &keymap_opts(edit_file))?;
     buf.set_keymap(Mode::Normal, "m", "", &keymap_opts(toggle_target))?;
     buf.set_keymap(Mode::Normal, "a", "", &keymap_opts(toggle_all_sessions))?;
     buf.set_keymap(Mode::Normal, "n", "", &keymap_opts(start_new))?;
@@ -423,8 +425,13 @@ fn activate() -> Result<()> {
             render()
         }
         Some(Action::Git(GitLine {
-            file: Some(path), ..
-        })) => open_file(&path),
+            file: Some(file),
+            change: Some(change),
+            ..
+        })) => diff::show_change(&file, &change),
+        Some(Action::Git(GitLine {
+            commit: Some(sha), ..
+        })) => diff::show_commit(&cwd()?, &sha),
         Some(Action::Session { buf: Some(buf), .. }) => focus_buffer(Buffer::from(buf)),
         Some(Action::Session {
             resume: Some((command, dir)),
@@ -434,6 +441,16 @@ fn activate() -> Result<()> {
             api::out_write("Harness: Neovimの外で起動中か、再開できないセッションです\n");
             Ok(())
         }
+        _ => Ok(()),
+    }
+}
+
+/// `e`: 変更のファイルをハーネスの右側に開く。
+fn edit_file() -> Result<()> {
+    match action_under_cursor()? {
+        Some(Action::Git(GitLine {
+            file: Some(path), ..
+        })) => open_file(&path),
         _ => Ok(()),
     }
 }
