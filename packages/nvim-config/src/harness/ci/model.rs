@@ -134,6 +134,43 @@ impl Step {
     }
 }
 
+/// 一覧に出すrunの範囲。`m`で順に切り替える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// branchを問わず、リポジトリ全体の直近のrun。
+    #[default]
+    All,
+    /// 今のbranchのrun。
+    Current,
+    /// mainのrun。
+    Main,
+}
+
+impl Target {
+    pub fn next(self) -> Self {
+        match self {
+            Target::All => Target::Current,
+            Target::Current => Target::Main,
+            Target::Main => Target::All,
+        }
+    }
+
+    /// 見出しに出す対象と、`m`の切替先。`branch`は今のbranch名。
+    pub fn label(self, branch: &str) -> String {
+        match self {
+            Target::All => "全branch（m で今のbranchへ）".to_string(),
+            Target::Current => format!("{branch}（m でmainへ）"),
+            Target::Main => "main（m で全branchへ）".to_string(),
+        }
+    }
+}
+
+/// 前回の更新から`interval`秒以上経っていれば取り直す。実行中のrunが無くても
+/// 取り直すことで、表示後に始まったrunを拾う。
+pub fn poll_due(updated_at: Option<i64>, now: i64, interval: i64) -> bool {
+    updated_at.is_some_and(|t| now - t >= interval)
+}
+
 /// ツリーの開閉単位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Node {
@@ -740,6 +777,23 @@ mod tests {
         };
         let lines = render(&view);
         assert_eq!(lines[1].0, "  取得できません: gh not found");
+    }
+
+    #[test]
+    fn target_cycles_through_all_current_and_main() {
+        assert_eq!(Target::default(), Target::All);
+        assert_eq!(Target::All.next(), Target::Current);
+        assert_eq!(Target::Current.next(), Target::Main);
+        assert_eq!(Target::Main.next(), Target::All);
+        assert_eq!(Target::Current.label("feat/x"), "feat/x（m でmainへ）");
+        assert!(Target::All.label("feat/x").starts_with("全branch"));
+    }
+
+    #[test]
+    fn poll_due_does_not_depend_on_active_runs() {
+        assert!(!poll_due(None, 100, 30));
+        assert!(!poll_due(Some(80), 100, 30));
+        assert!(poll_due(Some(70), 100, 30));
     }
 
     #[test]

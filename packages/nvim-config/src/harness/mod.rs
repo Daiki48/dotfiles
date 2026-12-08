@@ -38,7 +38,7 @@ struct State {
     actions: Vec<Option<Action>>,
 }
 
-const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m main切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m CI対象切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
 
 /// エージェントのterminalに付けるwinbar。描画のたびにRust側の`harness_winbar`を呼ぶ。
 const WINBAR: &str = "%{%v:lua.require'nvim_config'.harness_winbar()%}";
@@ -591,7 +591,7 @@ fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
 }
 
 fn toggle_target() -> Result<()> {
-    ci::toggle_target();
+    ci::cycle_target();
     render()
 }
 

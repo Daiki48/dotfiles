@@ -1,5 +1,6 @@
 //! CI欄の状態管理。`gh`は別スレッドで実行し、結果をlibuvのAsyncHandleでメインスレッドへ戻す。
-//! 実行中・保留のrunがあり、ハーネスが表示されている間だけ毎秒の再描画と30秒ごとの更新を行う。
+//! ハーネスが表示されている間は30秒ごとに一覧を取り直し、表示後に始まったrunも拾う。
+//! 実行中・保留のrunがある間は、経過時間を進めるため毎秒再描画する。
 
 mod fetch;
 pub mod model;
@@ -10,11 +11,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fetch::{Fetched, Response, Target};
-use model::{CiLine, Fetch, Job, JobLog, Node, Run, View};
+use fetch::{Fetched, Response};
+use model::{CiLine, Fetch, Job, JobLog, Node, Run, Target, View};
 use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
-/// 実行中・保留のrunがあるときの更新間隔（秒）。
+/// ハーネスを表示している間の更新間隔（秒）。変化がなければ304でAPI回数を消費しない。
 const POLL_SECONDS: i64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,11 +28,12 @@ enum Key {
 #[derive(Default)]
 struct Ci {
     cwd: PathBuf,
-    main: bool,
-    branch: Option<Result<String, String>>,
+    target: Target,
+    /// 今のbranch名。対象が今のbranchのときに取得し、見出しに使う。
+    branch: Option<String>,
     runs: Option<Fetch<Vec<Run>>>,
     /// `(cwd, branch)`ごとの前回の一覧とETag。304のときに再利用する。
-    runs_cache: HashMap<(PathBuf, String), (String, Vec<Run>)>,
+    runs_cache: HashMap<(PathBuf, Option<String>), (String, Vec<Run>)>,
     jobs: HashMap<u64, Fetch<Vec<Job>>>,
     jobs_etag: HashMap<u64, String>,
     logs: HashMap<u64, Fetch<JobLog>>,
@@ -131,12 +133,8 @@ where
 
 fn request_runs(ci: &mut Ci) {
     let cwd = ci.cwd.clone();
-    let target = if ci.main {
-        Target::Main
-    } else {
-        Target::Current
-    };
-    let etags: HashMap<String, String> = ci
+    let target = ci.target;
+    let etags: HashMap<Option<String>, String> = ci
         .runs_cache
         .iter()
         .filter(|((dir, _), _)| *dir == cwd)
@@ -146,13 +144,17 @@ fn request_runs(ci: &mut Ci) {
         ci.runs = Some(Fetch::Loading);
     }
     spawn(ci, Key::Runs, move || {
-        let branch = fetch::resolve_branch(&cwd, &target);
+        let branch = fetch::resolve_branch(&cwd, target);
         let result = match &branch {
-            Ok(b) => fetch::runs(&cwd, b, etags.get(b).map(String::as_str)),
+            Ok(b) => fetch::runs(&cwd, b.as_deref(), etags.get(b).map(String::as_str)),
             Err(err) => Err(err.clone()),
         };
         vec![
-            Response::Runs { branch, result },
+            Response::Runs {
+                target,
+                branch,
+                result,
+            },
             Response::Rate(fetch::rate(&cwd)),
         ]
     });
@@ -267,8 +269,20 @@ fn drain(hooks: Hooks) {
 
 fn apply(ci: &mut Ci, response: Response, open: &mut Option<(u64, Vec<String>, usize)>) {
     match response {
-        Response::Runs { branch, result } => {
+        Response::Runs {
+            target,
+            branch,
+            result,
+        } => {
             ci.inflight.remove(&Key::Runs);
+            // 取得中に`m`で対象が変わっていたら、古い対象の結果は捨てて取り直す。
+            if target != ci.target {
+                request_runs(ci);
+                return;
+            }
+            if let (Target::Current, Ok(Some(current))) = (target, &branch) {
+                ci.branch = Some(current.clone());
+            }
             ci.runs = Some(match (&branch, result) {
                 (_, Err(err)) => Fetch::Failed(err),
                 (Ok(b), Ok(Fetched::NotModified)) => {
@@ -289,7 +303,6 @@ fn apply(ci: &mut Ci, response: Response, open: &mut Option<(u64, Vec<String>, u
                 }
                 (Err(err), Ok(_)) => Fetch::Failed(err.clone()),
             });
-            ci.branch = Some(branch);
             // 展開中のrunが実行中なら、jobも追いかける。
             let active: Vec<u64> = runs_loaded(ci)
                 .iter()
@@ -359,7 +372,7 @@ fn tick(hooks: Hooks) {
     }
     let (active, poll) = CI.with_borrow(|ci| {
         let active = has_active(ci);
-        let poll = active && ci.updated_at.is_some_and(|t| now() - t >= POLL_SECONDS);
+        let poll = model::poll_due(ci.updated_at, now(), POLL_SECONDS);
         (active, poll)
     });
     if poll {
@@ -374,15 +387,7 @@ fn tick(hooks: Hooks) {
 /// CI欄の行。
 pub fn lines() -> Vec<(String, CiLine)> {
     CI.with_borrow(|ci| {
-        let branch = match &ci.branch {
-            Some(Ok(b)) => b.as_str(),
-            _ => "",
-        };
-        let label = if ci.main {
-            "main（m で今のbranchへ）".to_string()
-        } else {
-            format!("{branch}（m でmainへ）")
-        };
+        let label = ci.target.label(ci.branch.as_deref().unwrap_or(""));
         model::render(&View {
             branch: &label,
             runs: ci.runs.as_ref(),
@@ -436,10 +441,10 @@ pub fn is_expanded(node: Node) -> bool {
     CI.with_borrow(|ci| ci.expanded.contains(&node))
 }
 
-/// 今のbranchとmainを切り替える。
-pub fn toggle_target() {
+/// 全branch・今のbranch・mainを順に切り替える。
+pub fn cycle_target() {
     let cwd = CI.with_borrow_mut(|ci| {
-        ci.main = !ci.main;
+        ci.target = ci.target.next();
         ci.runs = None;
         ci.cwd.clone()
     });
