@@ -319,3 +319,4 @@ Config for CorvusSKK.
 - [GitHub Actions artifact容量管理と復旧](docs/codex-actions-artifacts.ja.md)
 - [Codex guardrailのRust実装](docs/codex-rust-guardrails.ja.md)
 - [disk cleanup運用](docs/clean-disk.ja.md)
+- [動画制作環境の導入手順](docs/video-production.ja.md)
