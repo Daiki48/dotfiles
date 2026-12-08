@@ -49,3 +49,7 @@
 #/target
 
 *.log
+
+# build-nvim-config で各環境ごとに生成するNeovim設定ライブラリ
+.config/nvim/lua/nvim_config.so
+.config/nvim/lua/nvim_config.dylib
