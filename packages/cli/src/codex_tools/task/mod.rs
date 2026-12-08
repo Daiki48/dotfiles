@@ -4480,14 +4480,29 @@ mod tests {
 
     #[test]
     fn inherited_writer_lease_survives_its_supervisor() {
+        use std::os::unix::process::CommandExt;
+
         let fixture = Fixture::new();
         let path = fixture.0.store.lease_path("task-one").unwrap();
         let lease = Lock::try_acquire(&path).unwrap().unwrap();
-        lease.inherit().unwrap();
-        let mut child = std::process::Command::new("/usr/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        // test processのdescriptorを継承可能にすると、並行するtestが起動した子processにも
+        // lockが渡り、このtestの子が終了しても解放されない。親側はclose-on-execのまま保ち、
+        // fork後の子の中でだけ継承可能にする。
+        let duplicate = unsafe { libc::fcntl(lease.fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(duplicate >= 3);
+        let inherited = unsafe { Lock::from_inherited(duplicate, &path) }.unwrap();
+        let mut command = std::process::Command::new("/usr/bin/sleep");
+        command.arg("30");
+        unsafe {
+            command.pre_exec(move || {
+                inherited
+                    .inherit()
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        // 親に残る複製を閉じ、lockを保持するのが子だけの状態にする。
+        drop(command);
         drop(lease);
         let retained = Lock::try_acquire(&path).unwrap().is_none();
         child.kill().unwrap();

@@ -553,16 +553,18 @@ mod tests {
         let reservation = Reservation::acquire_with_snapshot(&root, &budget, measured)
             .unwrap()
             .unwrap();
-        reservation.inherit().unwrap();
         drop(
             store::Lock::try_acquire(&slot_path(&root, 1))
                 .unwrap()
                 .unwrap(),
         );
-        let wrong_slot_fd = unsafe { libc::dup(reservation.fd()) };
+        // 並行するtestが起動した子processへlockが渡ると、最後の再取得が失敗する。
+        // 継承したdescriptorはclose-on-execの複製で代用し、test processの外へ出さない。
+        let duplicate = || unsafe { libc::fcntl(reservation.fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        let wrong_slot_fd = duplicate();
         assert!(wrong_slot_fd >= 3);
         assert!(Reservation::from_inherited(&root, 1, wrong_slot_fd).is_err());
-        let inherited_fd = unsafe { libc::dup(reservation.fd()) };
+        let inherited_fd = duplicate();
         assert!(inherited_fd >= 3);
         let child = Reservation::from_inherited(&root, reservation.slot(), inherited_fd).unwrap();
         drop(reservation);
