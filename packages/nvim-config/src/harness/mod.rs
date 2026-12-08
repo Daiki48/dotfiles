@@ -228,30 +228,36 @@ fn render() -> Result<()> {
     let cwd = api::call_function::<_, String>("getcwd", Array::new())?;
     let cwd = api::call_function::<_, String>("fnamemodify", (cwd, ":~"))?;
 
-    let mut lines = vec![format!("Harness  {cwd}"), String::new()];
-    let mut actions: Vec<Option<Action>> = vec![None, None];
+    // 欄の境目が一目で分かるよう、各欄の見出しの上に罫線を引く。
+    let rule = "─".repeat(rule_width(&buf));
+    let mut lines = vec![format!("Harness  {cwd}")];
+    let mut actions: Vec<Option<Action>> = vec![None];
+    let separate = |lines: &mut Vec<String>, actions: &mut Vec<Option<Action>>| {
+        lines.push(rule.clone());
+        actions.push(None);
+    };
+
+    separate(&mut lines, &mut actions);
     for (text, line) in ci::lines() {
         lines.push(text);
         actions.push(Some(Action::Ci(line)));
     }
-    lines.push(String::new());
-    actions.push(None);
+    separate(&mut lines, &mut actions);
     for (text, line) in git::lines() {
         lines.push(text);
         actions.push(Some(Action::Git(line)));
     }
-    lines.push(String::new());
-    actions.push(None);
+    separate(&mut lines, &mut actions);
     let (session_lines, session_actions) = session_section()?;
     lines.extend(session_lines);
     actions.extend(session_actions);
+    separate(&mut lines, &mut actions);
     let (agent_lines, agent_actions) = agents::render(&sessions()?);
-    lines.push(String::new());
-    actions.push(None);
     lines.extend(agent_lines);
     actions.extend(agent_actions.into_iter().map(|a| a.map(Action::Agent)));
-    lines.extend([String::new(), HELP.to_string()]);
-    actions.extend([None, None]);
+    separate(&mut lines, &mut actions);
+    lines.push(HELP.to_string());
+    actions.push(None);
 
     let opts = OptionOpts::builder().buffer(buf.clone()).build();
     api::set_option_value("modifiable", true, &opts)?;
@@ -265,6 +271,20 @@ fn render() -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// 罫線の長さ。ハーネスを表示しているwindowの幅に合わせ、非表示なら既定値を使う。
+fn rule_width(buf: &Buffer) -> usize {
+    const DEFAULT: usize = 60;
+    let win = api::call_function::<_, i64>("bufwinid", (buf.handle(),)).unwrap_or(-1);
+    if win == -1 {
+        return DEFAULT;
+    }
+    api::call_function::<_, i64>("winwidth", (win,))
+        .ok()
+        .and_then(|width| usize::try_from(width).ok())
+        .filter(|width| *width > 0)
+        .unwrap_or(DEFAULT)
 }
 
 /// terminal jobのpidからbuffer番号への対応。
