@@ -26,11 +26,11 @@ docker info
 
 ## 作業場所を決める
 
-素材、台本、書き出した動画はこのrepositoryの外に置きます。場所を1行で書いたファイルを用意し、スキルはそれを読みます。
+素材、台本、書き出した動画はこのrepositoryの外に置きます。場所を1行で書いたファイルを用意し、スキルはそれを読みます。場所は`/`で始まる絶対pathで書きます。`~`や相対pathは展開されず、実行した場所の下にディレクトリが作られてしまいます。
 
 ```shell
 mkdir -p ~/.config/make-video
-printf '%s\n' '<動画の作業ディレクトリ>' > ~/.config/make-video/workspace
+printf '%s\n' '/<動画の作業ディレクトリの絶対path>' > ~/.config/make-video/workspace
 mkdir -p "$(head -n 1 ~/.config/make-video/workspace)/_shared"
 ```
 
@@ -50,7 +50,7 @@ npx --yes hyperframes@latest doctor
 
 ### 公式スキルを全体へ入れない
 
-`hyperframes init`は既定で公式スキルを`~/.claude/skills`と`~/.agents/skills`へ書き込みます。`~/.agents/skills`はこのrepositoryへのsymlinkなので、そのままでは他者のファイルが公開repositoryへ混ざります。`--skip-skills`か`HYPERFRAMES_SKIP_SKILLS=1`を必ず付けます。
+`hyperframes init`は既定で公式スキルを`~/.claude/skills`と`~/.agents/skills`へ書き込みます。`~/.agents/skills`と、`claude`のsetupを実行した環境の`~/.claude/skills`は、このrepositoryへのsymlinkです。そのままでは他者のファイルが公開repositoryへ混ざります。`--skip-skills`か`HYPERFRAMES_SKIP_SKILLS=1`を必ず付けます。
 
 ```shell
 cd "$(head -n 1 ~/.config/make-video/workspace)"

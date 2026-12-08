@@ -11,7 +11,7 @@ Daikiは方針を話し、素材を置き、書き出したmp4を見て指摘す
 
 ## 作業場所
 
-- 動画の作業場所は`~/.config/make-video/workspace`の1行目に書かれたディレクトリとする。ファイルがなければDaikiに場所を確認して作る。
+- 動画の作業場所は`~/.config/make-video/workspace`の1行目に書かれたディレクトリとする。`/`で始まる絶対pathで、dotfilesなど公開repositoryの外にあることを確かめる。ファイルがない、または条件を満たさない場合はDaikiに場所を確認する。
 - 素材、立ち絵、台本、音声、書き出した動画は作業場所だけに置く。dotfilesなど公開repositoryと、そのIssue・PRへ持ち込まない。
 - 動画1本を1ディレクトリにし、複数の動画で使い回す素材は`_shared/`に置く。
 
@@ -41,8 +41,8 @@ Daikiは方針を話し、素材を置き、書き出したmp4を見て指摘す
 ## HyperFrames
 
 - プロジェクトの`package.json`が固定している版を`npx --yes hyperframes@<版>`で使う。構成の書き方は`docs <topic>`(`compositions`、`data-attributes`、`audio`、`gsap`、`rendering`)で確かめ、記憶で書かない。
-- 全コマンドに`HYPERFRAMES_SKIP_SKILLS=1`と`HYPERFRAMES_NO_TELEMETRY=1`を付ける。`init`は既定で`~/.agents/skills`へ公式スキルを書き込み、その実体はこのdotfilesである。公式スキルを使う場合も全体へは入れない。
-- 新規作成は`init <名前> --example blank --non-interactive --skip-skills --skip-transcribe`を使う。
+- 全コマンドに`HYPERFRAMES_SKIP_SKILLS=1`と`HYPERFRAMES_NO_TELEMETRY=1`を付ける。`init`は既定で`~/.claude/skills`と`~/.agents/skills`へ公式スキルを書き込み、どちらもsetupによって実体がこのdotfilesになる。公式スキルを使う場合も全体へは入れない。
+- 新規作成は作業場所へ移動してから`init <日付>-<題名> --example blank --non-interactive --skip-skills --skip-transcribe`を実行する。以降のコマンドは作成されたプロジェクトのディレクトリで実行する。
 - 時間で出し入れする要素には`class="clip"`、`data-start`、`data-duration`を付け、音声は`<audio>`を同じ属性で置く。GSAPのtimelineは`{ paused: true }`で1つ作り、`window.__timelines["<composition id>"]`へ登録する。
 - 乱数、現在時刻、通信に依存する処理を構成へ書かない。必要な値は生成時に確定させて埋め込む。
 - フォントはGoogle Fontsにある名前(日本語は`Noto Sans JP`など)を指定する。OSにしかないフォント名は`check`がエラーにする。
