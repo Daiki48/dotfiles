@@ -4,6 +4,7 @@
 mod agents;
 mod ci;
 mod git;
+mod sessions;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -24,6 +25,11 @@ enum Action {
     Agent(LineAction),
     Ci(CiLine),
     Git(GitLine),
+    /// Sessions欄の行。`buf`があれば移動し、なければ`resume`で再開する。
+    Session {
+        buf: Option<i32>,
+        resume: Option<(Vec<String>, PathBuf)>,
+    },
 }
 
 struct State {
@@ -31,8 +37,10 @@ struct State {
     actions: Vec<Option<Action>>,
 }
 
-const HELP: &str =
-    "<CR>/l 開く  h 閉じる  o ログ全文  m main切替  n 新規セッション  r 更新  q 閉じる";
+const HELP: &str = "<CR>/l 開く  h 閉じる  o ログ全文  m main切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+
+/// エージェントのterminalに付けるwinbar。描画のたびにRust側の`harness_winbar`を呼ぶ。
+const WINBAR: &str = "%{%v:lua.require'nvim_config'.harness_winbar()%}";
 
 const HOOKS: ci::Hooks = ci::Hooks {
     visible: harness_visible,
@@ -43,6 +51,15 @@ const HOOKS: ci::Hooks = ci::Hooks {
 const GIT_HOOKS: git::Hooks = git::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
+    cwd: || cwd().ok(),
+};
+
+const SESSION_HOOKS: sessions::Hooks = sessions::Hooks {
+    active: || harness_visible() || winbar_visible(),
+    redraw: || {
+        report(render());
+        report(exec("redrawstatus!"));
+    },
     cwd: || cwd().ok(),
 };
 
@@ -64,6 +81,7 @@ pub fn setup() -> Result<()> {
         "augroup Harness\n\
          autocmd!\n\
          autocmd TermOpen,TermClose,BufWipeout * lua vim.schedule(require('nvim_config').harness_refresh)\n\
+         autocmd TermOpen,BufWinEnter * lua require('nvim_config').harness_winbar_attach()\n\
          augroup END",
     )
 }
@@ -116,8 +134,10 @@ fn open() -> Result<()> {
     exec("setlocal nonumber norelativenumber signcolumn=no cursorline nowrap")?;
     ci::init(HOOKS)?;
     git::init(GIT_HOOKS)?;
+    sessions::init(SESSION_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
     git::refresh(cwd()?);
+    sessions::refresh(cwd()?);
     render()
 }
 
@@ -125,6 +145,7 @@ fn open() -> Result<()> {
 fn refresh_all() -> Result<()> {
     ci::refresh(cwd()?);
     git::refresh(cwd()?);
+    sessions::refresh(cwd()?);
     render()
 }
 
@@ -150,6 +171,7 @@ fn create_buffer() -> Result<Buffer> {
     buf.set_keymap(Mode::Normal, "h", "", &keymap_opts(collapse))?;
     buf.set_keymap(Mode::Normal, "o", "", &keymap_opts(open_full_log))?;
     buf.set_keymap(Mode::Normal, "m", "", &keymap_opts(toggle_target))?;
+    buf.set_keymap(Mode::Normal, "a", "", &keymap_opts(toggle_all_sessions))?;
     buf.set_keymap(Mode::Normal, "n", "", &keymap_opts(start_new))?;
     buf.set_keymap(Mode::Normal, "r", "", &keymap_opts(refresh_all))?;
     buf.set_keymap(Mode::Normal, "q", "", &keymap_opts(close))?;
@@ -216,6 +238,11 @@ fn render() -> Result<()> {
         lines.push(text);
         actions.push(Some(Action::Git(line)));
     }
+    lines.push(String::new());
+    actions.push(None);
+    let (session_lines, session_actions) = session_section()?;
+    lines.extend(session_lines);
+    actions.extend(session_actions);
     let (agent_lines, agent_actions) = agents::render(&sessions()?);
     lines.push(String::new());
     actions.push(None);
@@ -236,6 +263,133 @@ fn render() -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// terminal jobのpidからbuffer番号への対応。
+fn terminal_jobs() -> Vec<(u32, i32)> {
+    api::list_bufs()
+        .filter_map(|buf| {
+            let pid = buf.get_var::<i64>("terminal_job_pid").ok()?;
+            Some((u32::try_from(pid).ok()?, buf.handle()))
+        })
+        .collect()
+}
+
+fn session_section() -> Result<(Vec<String>, Vec<Option<Action>>)> {
+    let (all, rows) = sessions::snapshot();
+    let scope = if all {
+        "全ディレクトリ（a でこのリポジトリ）"
+    } else {
+        "このリポジトリ（a で全ディレクトリ）"
+    };
+    let mut lines = vec![format!("Sessions  {scope}")];
+    let mut actions = vec![None];
+    let Some(rows) = rows else {
+        lines.push("  取得中…".to_string());
+        actions.push(None);
+        return Ok((lines, actions));
+    };
+    if rows.is_empty() {
+        lines.push("  直近24時間のセッションはありません".to_string());
+        actions.push(None);
+    }
+    let jobs = terminal_jobs();
+    let home = sessions::home();
+    let now = ci::now();
+    for row in &rows {
+        let buf = jobs
+            .iter()
+            .find(|(pid, _)| row.matches_job(*pid))
+            .map(|(_, buf)| *buf);
+        lines.push(sessions::model::row_text(row, buf, now, home.as_deref()));
+        actions.push(Some(Action::Session {
+            buf,
+            resume: (!row.is_live())
+                .then(|| row.resume_command().map(|cmd| (cmd, row.cwd.clone())))
+                .flatten(),
+        }));
+    }
+    Ok((lines, actions))
+}
+
+fn toggle_all_sessions() -> Result<()> {
+    sessions::toggle_all();
+    render()
+}
+
+/// 終了したセッションを、そのディレクトリで右側のsplitに再開する。
+/// `:terminal`はコマンド中の`%`などを展開するため、`jobstart`に引数の配列で渡す。
+fn resume(command: &[String], dir: &std::path::Path) -> Result<()> {
+    exec("rightbelow vsplit")?;
+    exec("enew")?;
+    let opts = nvim_oxi::Dictionary::from_iter([
+        ("term", nvim_oxi::Object::from(true)),
+        (
+            "cwd",
+            nvim_oxi::Object::from(dir.to_string_lossy().as_ref()),
+        ),
+    ]);
+    let command = Array::from_iter(command.iter().map(String::as_str));
+    api::call_function::<_, i64>("jobstart", (command, opts))?;
+    exec("startinsert")
+}
+
+fn winbar_visible() -> bool {
+    api::get_current_tabpage()
+        .list_wins()
+        .is_ok_and(|mut wins| wins.any(|w| w.get_var::<i64>("harness_winbar").is_ok()))
+}
+
+/// bufferがエージェントのterminalなら、そのエージェント名を返す。
+fn terminal_agent(buf: &Buffer) -> Option<&'static str> {
+    let opts = OptionOpts::builder().buffer(buf.clone()).build();
+    if api::get_option_value::<String>("buftype", &opts).ok()? != "terminal" {
+        return None;
+    }
+    let name = buf.get_name().ok()?;
+    let agent = agents::terminal_command(&name.to_string_lossy()).and_then(agents::agent_index)?;
+    Some(AGENTS[agent].name)
+}
+
+/// 今のwindowがエージェントのterminalならwinbarを付け、そうでなければ外す。
+pub fn winbar_attach() {
+    let mut win = api::get_current_win();
+    let Ok(buf) = win.get_buf() else {
+        return;
+    };
+    if terminal_agent(&buf).is_some() {
+        let _ = win.set_var("harness_winbar", 1);
+        let opts = OptionOpts::builder()
+            .scope(nvim_oxi::api::opts::OptionScope::Local)
+            .build();
+        report(api::set_option_value("winbar", WINBAR, &opts).map_err(Into::into));
+        report(sessions::init(SESSION_HOOKS));
+        if let Ok(dir) = cwd() {
+            sessions::refresh(dir);
+        }
+    } else if win.get_var::<i64>("harness_winbar").is_ok() {
+        let _ = win.del_var("harness_winbar");
+        let opts = OptionOpts::builder()
+            .scope(nvim_oxi::api::opts::OptionScope::Local)
+            .build();
+        report(api::set_option_value("winbar", "", &opts).map_err(Into::into));
+    }
+}
+
+/// winbarの文字列。statuslineの評価中に呼ばれるため、保持している情報だけで組み立てる。
+/// `%{}`はwinbarを持つwindowを現在のwindowとして評価されるため、現在のbufferを見る
+/// （`g:statusline_winid`は`%!`形式のときだけ設定される）。
+pub fn winbar() -> String {
+    let buf = api::get_current_buf();
+    let Some(agent) = terminal_agent(&buf) else {
+        return String::new();
+    };
+    let row = buf
+        .get_var::<i64>("terminal_job_pid")
+        .ok()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(sessions::row_for_job);
+    sessions::model::winbar_text(agent, row.as_ref(), sessions::home().as_deref())
 }
 
 fn action_under_cursor() -> Result<Option<Action>> {
@@ -271,6 +425,15 @@ fn activate() -> Result<()> {
         Some(Action::Git(GitLine {
             file: Some(path), ..
         })) => open_file(&path),
+        Some(Action::Session { buf: Some(buf), .. }) => focus_buffer(Buffer::from(buf)),
+        Some(Action::Session {
+            resume: Some((command, dir)),
+            ..
+        }) => resume(&command, &dir),
+        Some(Action::Session { .. }) => {
+            api::out_write("Harness: Neovimの外で起動中か、再開できないセッションです\n");
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
