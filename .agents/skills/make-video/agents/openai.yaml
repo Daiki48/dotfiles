@@ -1,0 +1,4 @@
+interface:
+  display_name: "会話から動画を作成"
+  short_description: "台本と素材から解説動画をmp4へ書き出し、指摘で調整します"
+  default_prompt: "$make-video を使い、会話でシナリオを決めてから動画を作成し、書き出したmp4の場所と確認できた範囲を報告してください。"
