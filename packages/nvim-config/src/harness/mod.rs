@@ -2,10 +2,13 @@
 //! tmuxなどの外部ツールには依存せず、Neovimの標準機能だけで動く。
 
 mod agents;
+mod ci;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 use agents::{AGENTS, LineAction, Session, SessionState};
+use ci::model::{CiLine, Node};
 use nvim_oxi::api::opts::{CreateCommandOpts, ExecOpts, OptionOpts, SetKeymapOpts};
 use nvim_oxi::api::types::Mode;
 use nvim_oxi::api::{self, Buffer, Window};
@@ -13,10 +16,26 @@ use nvim_oxi::{Array, Result};
 
 const BUFFER_NAME: &str = "harness://agents";
 
+/// 行ごとの操作。
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    Agent(LineAction),
+    Ci(CiLine),
+}
+
 struct State {
     buf: Buffer,
-    actions: Vec<Option<LineAction>>,
+    actions: Vec<Option<Action>>,
 }
+
+const HELP: &str =
+    "<CR>/l 開く  h 閉じる  o ログ全文  m main切替  n 新規セッション  r 更新  q 閉じる";
+
+const HOOKS: ci::Hooks = ci::Hooks {
+    visible: harness_visible,
+    redraw: || report(render()),
+    open_log: |job, lines, offset| report(open_log(job, lines, offset)),
+};
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -66,6 +85,19 @@ fn harness_buffer() -> Option<Buffer> {
     })
 }
 
+fn cwd() -> Result<PathBuf> {
+    Ok(PathBuf::from(api::call_function::<_, String>(
+        "getcwd",
+        Array::new(),
+    )?))
+}
+
+fn harness_visible() -> bool {
+    harness_buffer().is_some_and(|buf| {
+        api::call_function::<_, i64>("bufwinid", (buf.handle(),)).is_ok_and(|win| win != -1)
+    })
+}
+
 fn open() -> Result<()> {
     let buf = match harness_buffer() {
         Some(buf) => buf,
@@ -73,6 +105,14 @@ fn open() -> Result<()> {
     };
     api::set_current_buf(&buf)?;
     exec("setlocal nonumber norelativenumber signcolumn=no cursorline nowrap")?;
+    ci::init(HOOKS)?;
+    ci::refresh_if_stale(cwd()?, 10);
+    render()
+}
+
+/// `r`: Agents欄を描き直し、CIを取り直す。
+fn refresh_all() -> Result<()> {
+    ci::refresh(cwd()?);
     render()
 }
 
@@ -94,8 +134,12 @@ fn create_buffer() -> Result<Buffer> {
             .build()
     };
     buf.set_keymap(Mode::Normal, "<CR>", "", &keymap_opts(activate))?;
+    buf.set_keymap(Mode::Normal, "l", "", &keymap_opts(expand))?;
+    buf.set_keymap(Mode::Normal, "h", "", &keymap_opts(collapse))?;
+    buf.set_keymap(Mode::Normal, "o", "", &keymap_opts(open_full_log))?;
+    buf.set_keymap(Mode::Normal, "m", "", &keymap_opts(toggle_target))?;
     buf.set_keymap(Mode::Normal, "n", "", &keymap_opts(start_new))?;
-    buf.set_keymap(Mode::Normal, "r", "", &keymap_opts(render))?;
+    buf.set_keymap(Mode::Normal, "r", "", &keymap_opts(refresh_all))?;
     buf.set_keymap(Mode::Normal, "q", "", &keymap_opts(close))?;
 
     STATE.with_borrow_mut(|state| {
@@ -147,7 +191,20 @@ fn render() -> Result<()> {
     };
     let cwd = api::call_function::<_, String>("getcwd", Array::new())?;
     let cwd = api::call_function::<_, String>("fnamemodify", (cwd, ":~"))?;
-    let (lines, actions) = agents::render(&cwd, &sessions()?);
+
+    let mut lines = vec![format!("Harness  {cwd}"), String::new()];
+    let mut actions: Vec<Option<Action>> = vec![None, None];
+    for (text, line) in ci::lines() {
+        lines.push(text);
+        actions.push(Some(Action::Ci(line)));
+    }
+    let (agent_lines, agent_actions) = agents::render(&sessions()?);
+    lines.push(String::new());
+    actions.push(None);
+    lines.extend(agent_lines);
+    actions.extend(agent_actions.into_iter().map(|a| a.map(Action::Agent)));
+    lines.extend([String::new(), HELP.to_string()]);
+    actions.extend([None, None]);
 
     let opts = OptionOpts::builder().buffer(buf.clone()).build();
     api::set_option_value("modifiable", true, &opts)?;
@@ -163,7 +220,7 @@ fn render() -> Result<()> {
     Ok(())
 }
 
-fn action_under_cursor() -> Result<Option<LineAction>> {
+fn action_under_cursor() -> Result<Option<Action>> {
     let (line, _) = api::get_current_win().get_cursor()?;
     Ok(STATE.with_borrow(|state| {
         state
@@ -174,16 +231,116 @@ fn action_under_cursor() -> Result<Option<LineAction>> {
 
 fn activate() -> Result<()> {
     match action_under_cursor()? {
-        Some(LineAction::Open { buf, .. }) => focus_buffer(Buffer::from(buf)),
-        Some(LineAction::Start { agent }) => start(agent),
-        None => Ok(()),
+        Some(Action::Agent(LineAction::Open { buf, .. })) => focus_buffer(Buffer::from(buf)),
+        Some(Action::Agent(LineAction::Start { agent })) => start(agent),
+        Some(Action::Ci(CiLine {
+            node: Some(node), ..
+        })) => {
+            if ci::is_expanded(node) {
+                ci::collapse(node);
+            } else {
+                ci::expand(node);
+            }
+            render()
+        }
+        _ => Ok(()),
     }
+}
+
+fn expand() -> Result<()> {
+    if let Some(Action::Ci(CiLine {
+        node: Some(node), ..
+    })) = action_under_cursor()?
+    {
+        ci::expand(node);
+        return render();
+    }
+    Ok(())
+}
+
+/// 開いているnodeを畳む。閉じたnodeやログ行では親を畳み、カーソルを親へ移す。
+fn collapse() -> Result<()> {
+    let Some(Action::Ci(line)) = action_under_cursor()? else {
+        return Ok(());
+    };
+    if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
+        ci::collapse(node);
+        return render();
+    }
+    let Some(parent) = line.parent else {
+        return Ok(());
+    };
+    ci::collapse(parent);
+    render()?;
+    move_cursor_to(parent)
+}
+
+fn move_cursor_to(node: Node) -> Result<()> {
+    let row = STATE.with_borrow(|state| {
+        state.as_ref().and_then(|s| {
+            s.actions.iter().position(
+                |a| matches!(a, Some(Action::Ci(CiLine { node: Some(n), .. })) if *n == node),
+            )
+        })
+    });
+    if let Some(row) = row {
+        api::get_current_win().set_cursor(row + 1, 0)?;
+    }
+    Ok(())
+}
+
+fn open_full_log() -> Result<()> {
+    let Some(Action::Ci(CiLine {
+        job: Some(job),
+        step,
+        ..
+    })) = action_under_cursor()?
+    else {
+        return Ok(());
+    };
+    match ci::full_log(job, step) {
+        Some((lines, offset)) => open_log(job, lines, offset),
+        None => {
+            api::out_write("Harness: ログを取得中です（実行中のjobは完了後に取得できます）\n");
+            render()
+        }
+    }
+}
+
+/// ログ全文を読み取り専用bufferで右側に開き、stepの先頭へ移動する。
+fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
+    let name = format!("harness://log/{job}");
+    let existing = api::call_function::<_, i64>("bufnr", (name.as_str(),))?;
+    let mut buf = if existing > 0 {
+        Buffer::from(existing as i32)
+    } else {
+        let mut buf = api::create_buf(false, true)?;
+        buf.set_name(&name)?;
+        buf
+    };
+    let opts = OptionOpts::builder().buffer(buf.clone()).build();
+    api::set_option_value("modifiable", true, &opts)?;
+    let written = buf.set_lines(.., true, lines);
+    api::set_option_value("modifiable", false, &opts)?;
+    written?;
+    api::set_option_value("bufhidden", "wipe", &opts)?;
+
+    exec("rightbelow vsplit")?;
+    api::set_current_buf(&buf)?;
+    exec("setlocal nowrap")?;
+    api::get_current_win().set_cursor(offset + 1, 0)?;
+    exec("normal! zt")
+}
+
+fn toggle_target() -> Result<()> {
+    ci::toggle_target();
+    render()
 }
 
 fn start_new() -> Result<()> {
     match action_under_cursor()? {
-        Some(action) => start(action.agent()),
-        None => Ok(()),
+        Some(Action::Agent(action)) => start(action.agent()),
+        _ => Ok(()),
     }
 }
 

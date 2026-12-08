@@ -82,14 +82,10 @@ pub fn agent_index(command: &str) -> Option<usize> {
     AGENTS.iter().position(|agent| agent.command == base)
 }
 
-/// ハーネスbufferの表示行と、行ごとの操作を返す。
-pub fn render(cwd: &str, sessions: &[Session]) -> (Vec<String>, Vec<Option<LineAction>>) {
-    let mut lines = vec![
-        format!("Harness  {cwd}"),
-        String::new(),
-        "Agents".to_string(),
-    ];
-    let mut actions = vec![None, None, None];
+/// Agents欄の表示行と、行ごとの操作を返す。
+pub fn render(sessions: &[Session]) -> (Vec<String>, Vec<Option<LineAction>>) {
+    let mut lines = vec!["Agents".to_string()];
+    let mut actions = vec![None];
 
     for (index, agent) in AGENTS.iter().enumerate() {
         let mut own: Vec<&Session> = sessions.iter().filter(|s| s.agent == index).collect();
@@ -114,10 +110,6 @@ pub fn render(cwd: &str, sessions: &[Session]) -> (Vec<String>, Vec<Option<LineA
             }));
         }
     }
-
-    lines.push(String::new());
-    lines.push("<CR> 開く/起動  n 新規セッション  r 更新  q 閉じる".to_string());
-    actions.extend([None, None]);
     (lines, actions)
 }
 
@@ -162,16 +154,16 @@ mod tests {
                 state: SessionState::Running,
             },
         ];
-        let (lines, actions) = render("~/dotfiles", &sessions);
+        let (lines, actions) = render(&sessions);
 
         assert_eq!(lines.len(), actions.len());
-        assert_eq!(lines[0], "Harness  ~/dotfiles");
-        assert_eq!(lines[3], "  claude   ●  実行中  (buf 7)");
-        assert_eq!(lines[4], "  claude   ○  終了  (buf 12)");
-        assert_eq!(lines[5], "  codex    -  未起動");
-        assert_eq!(actions[3], Some(LineAction::Open { agent: 0, buf: 7 }));
-        assert_eq!(actions[5], Some(LineAction::Start { agent: 1 }));
-        assert_eq!(actions[6], Some(LineAction::Start { agent: 2 }));
+        assert_eq!(lines[0], "Agents");
+        assert_eq!(lines[1], "  claude   ●  実行中  (buf 7)");
+        assert_eq!(lines[2], "  claude   ○  終了  (buf 12)");
+        assert_eq!(lines[3], "  codex    -  未起動");
+        assert_eq!(actions[1], Some(LineAction::Open { agent: 0, buf: 7 }));
+        assert_eq!(actions[3], Some(LineAction::Start { agent: 1 }));
+        assert_eq!(actions[4], Some(LineAction::Start { agent: 2 }));
         assert_eq!(actions[0], None);
     }
 }

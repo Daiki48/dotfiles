@@ -1,0 +1,466 @@
+//! CI欄の状態管理。`gh`は別スレッドで実行し、結果をlibuvのAsyncHandleでメインスレッドへ戻す。
+//! 実行中・保留のrunがあり、ハーネスが表示されている間だけ毎秒の再描画と30秒ごとの更新を行う。
+
+mod fetch;
+pub mod model;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fetch::{Fetched, Response, Target};
+use model::{CiLine, Fetch, Job, JobLog, Node, Run, View};
+use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
+
+/// 実行中・保留のrunがあるときの更新間隔（秒）。
+const POLL_SECONDS: i64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Runs,
+    Jobs(u64),
+    Log(u64),
+}
+
+#[derive(Default)]
+struct Ci {
+    cwd: PathBuf,
+    main: bool,
+    branch: Option<Result<String, String>>,
+    runs: Option<Fetch<Vec<Run>>>,
+    /// `(cwd, branch)`ごとの前回の一覧とETag。304のときに再利用する。
+    runs_cache: HashMap<(PathBuf, String), (String, Vec<Run>)>,
+    jobs: HashMap<u64, Fetch<Vec<Job>>>,
+    jobs_etag: HashMap<u64, String>,
+    logs: HashMap<u64, Fetch<JobLog>>,
+    expanded: HashSet<Node>,
+    /// jobの取得後に失敗箇所を自動展開するrun。
+    auto_expand: HashSet<u64>,
+    inflight: HashSet<Key>,
+    rate: Option<(u64, u64)>,
+    updated_at: Option<i64>,
+    /// 取得後に全文を開くjobとstep。
+    pending_open: Option<(u64, Option<u64>)>,
+}
+
+struct Runtime {
+    sender: Sender<Response>,
+    receiver: Receiver<Response>,
+    wake: AsyncHandle,
+    _timer: TimerHandle,
+}
+
+thread_local! {
+    static CI: RefCell<Ci> = RefCell::new(Ci::default());
+    static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+}
+
+/// ハーネスとのつなぎ込み。
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    /// ハーネスが表示されているか。
+    pub visible: fn() -> bool,
+    /// ハーネスを再描画する。
+    pub redraw: fn(),
+    /// ログ全文をbufferで開く。
+    pub open_log: fn(u64, Vec<String>, usize),
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// AsyncHandleと毎秒のtimerを用意する。2回目以降は何もしない。
+pub fn init(hooks: Hooks) -> nvim_oxi::Result<()> {
+    if RUNTIME.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+    let (sender, receiver) = channel();
+    // libuvのcallbackからはNeovim APIを直接呼ばず、次のevent loopで処理する。
+    let wake = AsyncHandle::new(move || {
+        nvim_oxi::schedule(move |_| {
+            drain(hooks);
+            Ok::<_, nvim_oxi::Error>(())
+        });
+        Ok::<_, nvim_oxi::Error>(())
+    })?;
+    let timer = TimerHandle::start(Duration::from_secs(1), Duration::from_secs(1), move |_| {
+        nvim_oxi::schedule(move |_| {
+            tick(hooks);
+            Ok::<_, nvim_oxi::Error>(())
+        });
+        Ok::<_, nvim_oxi::Error>(())
+    })?;
+    RUNTIME.with_borrow_mut(|rt| {
+        *rt = Some(Runtime {
+            sender,
+            receiver,
+            wake,
+            _timer: timer,
+        })
+    });
+    Ok(())
+}
+
+/// 同じ取得が進行中でなければ、別スレッドで実行する。
+fn spawn<F>(ci: &mut Ci, key: Key, work: F)
+where
+    F: FnOnce() -> Vec<Response> + Send + 'static,
+{
+    if !ci.inflight.insert(key) {
+        return;
+    }
+    let Some((sender, wake)) =
+        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.wake.clone())))
+    else {
+        ci.inflight.remove(&key);
+        return;
+    };
+    std::thread::spawn(move || {
+        for response in work() {
+            let _ = sender.send(response);
+        }
+        let _ = wake.send();
+    });
+}
+
+fn request_runs(ci: &mut Ci) {
+    let cwd = ci.cwd.clone();
+    let target = if ci.main {
+        Target::Main
+    } else {
+        Target::Current
+    };
+    let etags: HashMap<String, String> = ci
+        .runs_cache
+        .iter()
+        .filter(|((dir, _), _)| *dir == cwd)
+        .map(|((_, branch), (etag, _))| (branch.clone(), etag.clone()))
+        .collect();
+    if ci.runs.is_none() {
+        ci.runs = Some(Fetch::Loading);
+    }
+    spawn(ci, Key::Runs, move || {
+        let branch = fetch::resolve_branch(&cwd, &target);
+        let result = match &branch {
+            Ok(b) => fetch::runs(&cwd, b, etags.get(b).map(String::as_str)),
+            Err(err) => Err(err.clone()),
+        };
+        vec![
+            Response::Runs { branch, result },
+            Response::Rate(fetch::rate(&cwd)),
+        ]
+    });
+}
+
+fn request_jobs(ci: &mut Ci, run: u64) {
+    let cwd = ci.cwd.clone();
+    let etag = ci
+        .jobs_etag
+        .get(&run)
+        .filter(|_| matches!(ci.jobs.get(&run), Some(Fetch::Loaded(_))))
+        .cloned();
+    ci.jobs.entry(run).or_insert(Fetch::Loading);
+    spawn(ci, Key::Jobs(run), move || {
+        vec![Response::Jobs {
+            run,
+            result: fetch::jobs(&cwd, run, etag.as_deref()),
+        }]
+    });
+}
+
+fn request_log(ci: &mut Ci, job: u64) {
+    if matches!(ci.logs.get(&job), Some(Fetch::Loaded(_) | Fetch::Loading)) {
+        return;
+    }
+    let cwd = ci.cwd.clone();
+    ci.logs.insert(job, Fetch::Loading);
+    spawn(ci, Key::Log(job), move || {
+        vec![Response::Log {
+            job,
+            result: fetch::log(&cwd, job),
+        }]
+    });
+}
+
+fn find_job(ci: &Ci, job: u64) -> Option<&Job> {
+    ci.jobs.values().find_map(|fetch| match fetch {
+        Fetch::Loaded(jobs) => jobs.iter().find(|j| j.id == job),
+        _ => None,
+    })
+}
+
+/// 展開中の完了済みjobで、ログが未取得のものを取りに行く。
+fn request_visible_logs(ci: &mut Ci) {
+    let wanted: Vec<u64> = ci
+        .expanded
+        .iter()
+        .filter_map(|node| match node {
+            Node::Step { job, .. } => Some(*job),
+            _ => None,
+        })
+        .filter(|job| find_job(ci, *job).is_some_and(|j| !j.state().is_active()))
+        .collect();
+    for job in wanted {
+        request_log(ci, job);
+    }
+}
+
+fn runs_loaded(ci: &Ci) -> &[Run] {
+    match &ci.runs {
+        Some(Fetch::Loaded(runs)) => runs,
+        _ => &[],
+    }
+}
+
+/// 一覧を更新する。展開中のrunのjobも続けて取り直す（変化がなければ304で回数を消費しない）。
+pub fn refresh(cwd: PathBuf) {
+    CI.with_borrow_mut(|ci| {
+        if ci.cwd != cwd {
+            *ci = Ci {
+                cwd,
+                runs_cache: std::mem::take(&mut ci.runs_cache),
+                ..Ci::default()
+            };
+        }
+        ci.updated_at = Some(now());
+        // 展開中のrunのjobは、一覧の取得後にまとめて取り直す。
+        request_runs(ci);
+    });
+}
+
+/// 最後の更新から`seconds`秒以上経っていれば更新する。
+pub fn refresh_if_stale(cwd: PathBuf, seconds: i64) {
+    let stale =
+        CI.with_borrow(|ci| ci.cwd != cwd || ci.updated_at.is_none_or(|t| now() - t >= seconds));
+    if stale {
+        refresh(cwd);
+    }
+}
+
+fn drain(hooks: Hooks) {
+    let responses: Vec<Response> = RUNTIME.with_borrow(|rt| {
+        rt.as_ref()
+            .map(|rt| rt.receiver.try_iter().collect())
+            .unwrap_or_default()
+    });
+    if responses.is_empty() {
+        return;
+    }
+    let mut open = None;
+    CI.with_borrow_mut(|ci| {
+        for response in responses {
+            apply(ci, response, &mut open);
+        }
+        request_visible_logs(ci);
+    });
+    if let Some((job, lines, offset)) = open {
+        (hooks.open_log)(job, lines, offset);
+    }
+    (hooks.redraw)();
+}
+
+fn apply(ci: &mut Ci, response: Response, open: &mut Option<(u64, Vec<String>, usize)>) {
+    match response {
+        Response::Runs { branch, result } => {
+            ci.inflight.remove(&Key::Runs);
+            ci.runs = Some(match (&branch, result) {
+                (_, Err(err)) => Fetch::Failed(err),
+                (Ok(b), Ok(Fetched::NotModified)) => {
+                    let key = (ci.cwd.clone(), b.clone());
+                    Fetch::Loaded(
+                        ci.runs_cache
+                            .get(&key)
+                            .map(|c| c.1.clone())
+                            .unwrap_or_default(),
+                    )
+                }
+                (Ok(b), Ok(Fetched::Body { etag, value })) => {
+                    if let Some(etag) = etag {
+                        ci.runs_cache
+                            .insert((ci.cwd.clone(), b.clone()), (etag, value.clone()));
+                    }
+                    Fetch::Loaded(value)
+                }
+                (Err(err), Ok(_)) => Fetch::Failed(err.clone()),
+            });
+            ci.branch = Some(branch);
+            // 展開中のrunが実行中なら、jobも追いかける。
+            let active: Vec<u64> = runs_loaded(ci)
+                .iter()
+                .filter(|r| ci.expanded.contains(&Node::Run(r.id)))
+                .map(|r| r.id)
+                .collect();
+            for run in active {
+                request_jobs(ci, run);
+            }
+        }
+        Response::Jobs { run, result } => {
+            ci.inflight.remove(&Key::Jobs(run));
+            match result {
+                Ok(Fetched::NotModified) => {}
+                Ok(Fetched::Body { etag, value }) => {
+                    if let Some(etag) = etag {
+                        ci.jobs_etag.insert(run, etag);
+                    }
+                    ci.jobs.insert(run, Fetch::Loaded(value));
+                }
+                Err(err) => {
+                    ci.jobs.insert(run, Fetch::Failed(err));
+                }
+            }
+            if ci.auto_expand.remove(&run)
+                && let Some(Fetch::Loaded(jobs)) = ci.jobs.get(&run)
+            {
+                let path = model::failure_path(jobs);
+                ci.expanded.extend(path);
+            }
+        }
+        Response::Log { job, result } => {
+            ci.inflight.remove(&Key::Log(job));
+            let fetched = match result {
+                Ok(raw) => {
+                    let steps = find_job(ci, job)
+                        .map(|j| j.steps.clone())
+                        .unwrap_or_default();
+                    Fetch::Loaded(model::split_log(&raw, &steps))
+                }
+                Err(err) => Fetch::Failed(err),
+            };
+            if let (Some((want, step)), Fetch::Loaded(log)) = (ci.pending_open, &fetched)
+                && want == job
+            {
+                let offset = step.and_then(|s| log.offsets.get(&s).copied()).unwrap_or(0);
+                *open = Some((job, log.lines.clone(), offset));
+                ci.pending_open = None;
+            }
+            ci.logs.insert(job, fetched);
+        }
+        Response::Rate(rate) => {
+            if rate.is_some() {
+                ci.rate = rate;
+            }
+        }
+    }
+}
+
+fn has_active(ci: &Ci) -> bool {
+    runs_loaded(ci).iter().any(|r| r.state().is_active())
+}
+
+fn tick(hooks: Hooks) {
+    if !(hooks.visible)() {
+        return;
+    }
+    let (active, poll) = CI.with_borrow(|ci| {
+        let active = has_active(ci);
+        let poll = active && ci.updated_at.is_some_and(|t| now() - t >= POLL_SECONDS);
+        (active, poll)
+    });
+    if poll {
+        let cwd = CI.with_borrow(|ci| ci.cwd.clone());
+        refresh(cwd);
+    }
+    if active {
+        (hooks.redraw)();
+    }
+}
+
+/// CI欄の行。
+pub fn lines() -> Vec<(String, CiLine)> {
+    CI.with_borrow(|ci| {
+        let branch = match &ci.branch {
+            Some(Ok(b)) => b.as_str(),
+            _ => "",
+        };
+        let label = if ci.main {
+            "main（m で今のbranchへ）".to_string()
+        } else {
+            format!("{branch}（m でmainへ）")
+        };
+        model::render(&View {
+            branch: &label,
+            runs: ci.runs.as_ref(),
+            jobs: &ci.jobs,
+            logs: &ci.logs,
+            expanded: &ci.expanded,
+            now: now(),
+            rate: ci.rate,
+            updated_at: ci.updated_at,
+        })
+    })
+}
+
+/// nodeを開く。runならjob、stepならログを取りに行く。
+pub fn expand(node: Node) {
+    CI.with_borrow_mut(|ci| {
+        if !ci.expanded.insert(node) {
+            return;
+        }
+        match node {
+            Node::Run(run) => {
+                let failed = runs_loaded(ci)
+                    .iter()
+                    .any(|r| r.id == run && r.state() == model::State::Failure);
+                if failed {
+                    ci.auto_expand.insert(run);
+                }
+                match ci.jobs.get(&run) {
+                    Some(Fetch::Loaded(jobs)) if failed => {
+                        let path = model::failure_path(jobs);
+                        ci.expanded.extend(path);
+                        ci.auto_expand.remove(&run);
+                        request_visible_logs(ci);
+                    }
+                    _ => request_jobs(ci, run),
+                }
+            }
+            Node::Job(_) => {}
+            Node::Step { .. } => request_visible_logs(ci),
+        }
+    });
+}
+
+pub fn collapse(node: Node) {
+    CI.with_borrow_mut(|ci| {
+        ci.expanded.remove(&node);
+    });
+}
+
+pub fn is_expanded(node: Node) -> bool {
+    CI.with_borrow(|ci| ci.expanded.contains(&node))
+}
+
+/// 今のbranchとmainを切り替える。
+pub fn toggle_target() {
+    let cwd = CI.with_borrow_mut(|ci| {
+        ci.main = !ci.main;
+        ci.runs = None;
+        ci.cwd.clone()
+    });
+    refresh(cwd);
+}
+
+/// jobのログ全文を返す。未取得なら取得を始め、届いたら開く。
+pub fn full_log(job: u64, step: Option<u64>) -> Option<(Vec<String>, usize)> {
+    CI.with_borrow_mut(|ci| {
+        if let Some(Fetch::Loaded(log)) = ci.logs.get(&job) {
+            let offset = step.and_then(|s| log.offsets.get(&s).copied()).unwrap_or(0);
+            return Some((log.lines.clone(), offset));
+        }
+        if find_job(ci, job).is_some_and(|j| j.state().is_active()) {
+            return None;
+        }
+        if matches!(ci.logs.get(&job), Some(Fetch::Failed(_))) {
+            ci.logs.remove(&job);
+        }
+        ci.pending_open = Some((job, step));
+        request_log(ci, job);
+        None
+    })
+}

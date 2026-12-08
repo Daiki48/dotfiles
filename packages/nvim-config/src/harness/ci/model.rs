@@ -1,0 +1,756 @@
+//! CI欄のデータ型と表示ロジック。Neovim APIに依存しないためunit testで検証する。
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Deserialize;
+
+/// `actions/runs`の応答。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunsResponse {
+    pub workflow_runs: Vec<Run>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Run {
+    pub id: u64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub display_title: String,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub run_started_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub run_number: u64,
+}
+
+/// `actions/runs/{id}/jobs`の応答。
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobsResponse {
+    pub jobs: Vec<Job>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Job {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Step {
+    pub number: u64,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+/// run・job・stepに共通する表示用の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Queued,
+    Running,
+    Success,
+    Failure,
+    Cancelled,
+    Skipped,
+}
+
+impl State {
+    pub fn from_api(status: &str, conclusion: Option<&str>) -> Self {
+        match status {
+            "completed" => match conclusion {
+                Some("success") => State::Success,
+                Some("cancelled") => State::Cancelled,
+                Some("skipped" | "neutral") => State::Skipped,
+                _ => State::Failure,
+            },
+            "in_progress" => State::Running,
+            _ => State::Queued,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, State::Queued | State::Running)
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            State::Queued => "◌",
+            State::Running => "●",
+            State::Success => "✓",
+            State::Failure => "✗",
+            State::Cancelled => "⊘",
+            State::Skipped => "-",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            State::Queued => "保留",
+            State::Running => "実行中",
+            State::Success => "成功",
+            State::Failure => "失敗",
+            State::Cancelled => "キャンセル",
+            State::Skipped => "スキップ",
+        }
+    }
+}
+
+impl Run {
+    pub fn state(&self) -> State {
+        State::from_api(&self.status, self.conclusion.as_deref())
+    }
+}
+
+impl Job {
+    pub fn state(&self) -> State {
+        State::from_api(&self.status, self.conclusion.as_deref())
+    }
+}
+
+impl Step {
+    pub fn state(&self) -> State {
+        State::from_api(&self.status, self.conclusion.as_deref())
+    }
+}
+
+/// ツリーの開閉単位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Node {
+    Run(u64),
+    Job(u64),
+    Step { job: u64, number: u64 },
+}
+
+/// 非同期に取得する値の状態。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fetch<T> {
+    Loading,
+    Loaded(T),
+    Failed(String),
+}
+
+/// stepごとに分けたjobのログ。`offsets`は全文中で各stepが始まる行番号（0始まり）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct JobLog {
+    pub lines: Vec<String>,
+    pub steps: HashMap<u64, Vec<String>>,
+    pub offsets: HashMap<u64, usize>,
+}
+
+/// 描画した行に対応するツリー上の位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CiLine {
+    /// 開閉できるnode。ログ行やメッセージ行では`None`。
+    pub node: Option<Node>,
+    /// `h`で畳む親node。
+    pub parent: Option<Node>,
+    /// `o`で全文を開くjob。
+    pub job: Option<u64>,
+    /// `o`で移動するstep。
+    pub step: Option<u64>,
+}
+
+/// stepのログとしてツリー内に表示する最大行数。
+pub const LOG_TAIL: usize = 40;
+
+/// 描画に必要な状態をまとめたもの。
+pub struct View<'a> {
+    pub branch: &'a str,
+    pub runs: Option<&'a Fetch<Vec<Run>>>,
+    pub jobs: &'a HashMap<u64, Fetch<Vec<Job>>>,
+    pub logs: &'a HashMap<u64, Fetch<JobLog>>,
+    pub expanded: &'a HashSet<Node>,
+    pub now: i64,
+    pub rate: Option<(u64, u64)>,
+    pub updated_at: Option<i64>,
+}
+
+/// `2026-01-02T03:04:05Z`や小数秒付きの時刻をUNIX秒へ変換する。
+pub fn parse_timestamp(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnantのdays_from_civil。
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// 経過秒を`3分12秒`のように表す。
+pub fn format_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let (hours, minutes, secs) = (seconds / 3_600, seconds % 3_600 / 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}時間{minutes:02}分")
+    } else if minutes > 0 {
+        format!("{minutes}分{secs:02}秒")
+    } else {
+        format!("{secs}秒")
+    }
+}
+
+fn elapsed(started: Option<&str>, completed: Option<&str>, now: i64) -> Option<String> {
+    let start = parse_timestamp(started?)?;
+    let end = completed.and_then(parse_timestamp).unwrap_or(now);
+    Some(format_duration(end - start))
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 端末の色付けなどのエスケープシーケンスを取り除く。
+pub fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c != '\r' && c != '\u{feff}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 行頭の`2026-01-02T03:04:05.1234567Z `を時刻と本文に分ける。
+fn split_timestamp(line: &str) -> (Option<i64>, &str) {
+    match line.split_once(' ') {
+        Some((head, rest)) if head.ends_with('Z') => match parse_timestamp(head) {
+            Some(ts) => (Some(ts), rest),
+            None => (None, line),
+        },
+        _ => (None, line),
+    }
+}
+
+/// 開始時刻と同じ秒の行で、次のstepの先頭とみなす書き出し。
+const STEP_MARKERS: [&str; 3] = [
+    "##[group]Run ",
+    "Post job cleanup.",
+    "Cleaning up orphan processes",
+];
+
+/// jobの生ログをstepごとに分ける。各行の時刻とstepの開始時刻を照らし合わせ、
+/// 開始時刻と同じ秒の行は`STEP_MARKERS`で始まる場合だけ次のstepへ進める。
+pub fn split_log(raw: &str, steps: &[Step]) -> JobLog {
+    let mut ordered: Vec<&Step> = steps.iter().collect();
+    ordered.sort_by_key(|s| s.number);
+    let starts: Vec<Option<i64>> = ordered
+        .iter()
+        .map(|s| s.started_at.as_deref().and_then(parse_timestamp))
+        .collect();
+
+    let mut log = JobLog::default();
+    let mut current = 0usize;
+    for raw_line in raw.lines() {
+        let clean = strip_ansi(raw_line);
+        let (ts, text) = split_timestamp(&clean);
+        if let Some(ts) = ts {
+            // 同じ秒に始まるstepが続く場合、先頭の書き出し1行につき1つだけ進める。
+            let mut advanced_by_group = false;
+            while let Some(next_start) = starts.get(current + 1).copied().flatten() {
+                if ts > next_start {
+                    current += 1;
+                } else if ts == next_start
+                    && !advanced_by_group
+                    && STEP_MARKERS.iter().any(|m| text.starts_with(m))
+                {
+                    current += 1;
+                    advanced_by_group = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        let text = text.to_string();
+        if let Some(step) = ordered.get(current) {
+            log.offsets.entry(step.number).or_insert(log.lines.len());
+            log.steps.entry(step.number).or_default().push(text.clone());
+        }
+        log.lines.push(text);
+    }
+    log
+}
+
+fn push(lines: &mut Vec<(String, CiLine)>, text: String, line: CiLine) {
+    lines.push((text, line));
+}
+
+const EMPTY: CiLine = CiLine {
+    node: None,
+    parent: None,
+    job: None,
+    step: None,
+};
+
+/// CI欄の行と、行ごとのツリー位置を返す。
+pub fn render(view: &View) -> Vec<(String, CiLine)> {
+    let mut lines = Vec::new();
+    let mut header = format!("CI  {}", view.branch);
+    if let Some((remaining, limit)) = view.rate {
+        header.push_str(&format!("   API {remaining}/{limit}"));
+    }
+    if let Some(updated) = view.updated_at {
+        header.push_str(&format!(
+            "   {}前に更新",
+            format_duration(view.now - updated)
+        ));
+    }
+    push(&mut lines, header, EMPTY);
+
+    let runs = match view.runs {
+        None | Some(Fetch::Loading) => {
+            push(&mut lines, "  取得中…".to_string(), EMPTY);
+            return lines;
+        }
+        Some(Fetch::Failed(err)) => {
+            push(&mut lines, format!("  取得できません: {err}"), EMPTY);
+            return lines;
+        }
+        Some(Fetch::Loaded(runs)) => runs,
+    };
+    if runs.is_empty() {
+        push(&mut lines, "  runはありません".to_string(), EMPTY);
+    }
+
+    for run in runs {
+        let node = Node::Run(run.id);
+        let open = view.expanded.contains(&node);
+        let state = run.state();
+        let workflow = run.name.as_deref().unwrap_or("workflow");
+        let branch = run.head_branch.as_deref().unwrap_or("-");
+        let mut text = format!(
+            "{} {} {workflow} #{} {branch}  {}  {}",
+            if open { "▾" } else { "▸" },
+            state.icon(),
+            run.run_number,
+            truncate(&run.display_title, 40),
+            state.label(),
+        );
+        if let Some(time) = elapsed(
+            run.run_started_at.as_deref(),
+            (!state.is_active())
+                .then_some(run.updated_at.as_deref())
+                .flatten(),
+            view.now,
+        ) {
+            text.push_str(&format!("  {time}"));
+        }
+        push(
+            &mut lines,
+            text,
+            CiLine {
+                node: Some(node),
+                ..EMPTY
+            },
+        );
+        if open {
+            render_jobs(&mut lines, view, run.id);
+        }
+    }
+    lines
+}
+
+fn render_jobs(lines: &mut Vec<(String, CiLine)>, view: &View, run: u64) {
+    let parent = Some(Node::Run(run));
+    let message = |text: &str| (format!("    {text}"), CiLine { parent, ..EMPTY });
+    let jobs = match view.jobs.get(&run) {
+        None | Some(Fetch::Loading) => return lines.push(message("取得中…")),
+        Some(Fetch::Failed(err)) => return lines.push(message(&format!("取得できません: {err}"))),
+        Some(Fetch::Loaded(jobs)) => jobs,
+    };
+    if jobs.is_empty() {
+        lines.push(message("jobはありません"));
+    }
+    for job in jobs {
+        let node = Node::Job(job.id);
+        let open = view.expanded.contains(&node);
+        let state = job.state();
+        let mut text = format!(
+            "  {} {} {}  {}",
+            if open { "▾" } else { "▸" },
+            state.icon(),
+            job.name,
+            state.label()
+        );
+        if let Some(time) = elapsed(
+            job.started_at.as_deref(),
+            job.completed_at.as_deref(),
+            view.now,
+        ) {
+            text.push_str(&format!("  {time}"));
+        }
+        push(
+            lines,
+            text,
+            CiLine {
+                node: Some(node),
+                parent,
+                job: Some(job.id),
+                step: None,
+            },
+        );
+        if open {
+            render_steps(lines, view, job);
+        }
+    }
+}
+
+fn render_steps(lines: &mut Vec<(String, CiLine)>, view: &View, job: &Job) {
+    let parent = Some(Node::Job(job.id));
+    for step in &job.steps {
+        let node = Node::Step {
+            job: job.id,
+            number: step.number,
+        };
+        let open = view.expanded.contains(&node);
+        let state = step.state();
+        let arrow = if open { "▾" } else { "▸" };
+        let mut text = format!("    {arrow} {} {}", state.icon(), step.name);
+        if state.is_active() {
+            text.push_str(&format!("  {}", state.label()));
+        }
+        if state != State::Queued
+            && let Some(time) = elapsed(
+                step.started_at.as_deref(),
+                step.completed_at.as_deref(),
+                view.now,
+            )
+        {
+            text.push_str(&format!("  {time}"));
+        }
+        push(
+            lines,
+            text,
+            CiLine {
+                node: Some(node),
+                parent,
+                job: Some(job.id),
+                step: Some(step.number),
+            },
+        );
+        if open {
+            render_log(lines, view, job, step.number);
+        }
+    }
+}
+
+fn render_log(lines: &mut Vec<(String, CiLine)>, view: &View, job: &Job, step: u64) {
+    let line = CiLine {
+        node: None,
+        parent: Some(Node::Step {
+            job: job.id,
+            number: step,
+        }),
+        job: Some(job.id),
+        step: Some(step),
+    };
+    let indent = "        ";
+    if job.state().is_active() {
+        lines.push((format!("{indent}（ログはjob完了後に表示）"), line));
+        return;
+    }
+    match view.logs.get(&job.id) {
+        None | Some(Fetch::Loading) => lines.push((format!("{indent}取得中…"), line)),
+        Some(Fetch::Failed(err)) => lines.push((format!("{indent}取得できません: {err}"), line)),
+        Some(Fetch::Loaded(log)) => {
+            let empty = Vec::new();
+            let step_lines = log.steps.get(&step).unwrap_or(&empty);
+            if step_lines.is_empty() {
+                lines.push((format!("{indent}（ログなし）"), line));
+                return;
+            }
+            let skip = step_lines.len().saturating_sub(LOG_TAIL);
+            if skip > 0 {
+                lines.push((format!("{indent}…（{skip}行省略。o で全文）"), line));
+            }
+            for text in &step_lines[skip..] {
+                lines.push((format!("{indent}{text}"), line));
+            }
+        }
+    }
+}
+
+/// 失敗したrunを開いたときに、自動で展開する失敗job・stepを返す。
+pub fn failure_path(jobs: &[Job]) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    for job in jobs.iter().filter(|j| j.state() == State::Failure) {
+        nodes.push(Node::Job(job.id));
+        for step in job.steps.iter().filter(|s| s.state() == State::Failure) {
+            nodes.push(Node::Step {
+                job: job.id,
+                number: step.number,
+            });
+        }
+    }
+    nodes
+}
+
+/// `gh api -i`の出力を、HTTP status・ETag・本文に分ける。
+pub fn parse_http(output: &str) -> Option<(u16, Option<String>, &str)> {
+    let (head, body) = output
+        .split_once("\r\n\r\n")
+        .or_else(|| output.split_once("\n\n"))
+        .unwrap_or((output, ""));
+    let mut head_lines = head.lines();
+    let status = head_lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let etag = head_lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("etag")
+            .then(|| value.trim().to_string())
+    });
+    Some((status, etag, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(number: u64, name: &str, status: &str, conclusion: Option<&str>, start: &str) -> Step {
+        Step {
+            number,
+            name: name.to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            started_at: Some(start.to_string()),
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn parse_timestamp_handles_fraction_and_rejects_garbage() {
+        assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_timestamp("2000-03-01T00:00:01Z"), Some(951_868_801));
+        assert_eq!(
+            parse_timestamp("2000-03-01T00:00:01.1234567Z"),
+            Some(951_868_801)
+        );
+        assert_eq!(parse_timestamp("not a time"), None);
+    }
+
+    #[test]
+    fn format_duration_uses_largest_units() {
+        assert_eq!(format_duration(45), "45秒");
+        assert_eq!(format_duration(192), "3分12秒");
+        assert_eq!(format_duration(3_720), "1時間02分");
+        assert_eq!(format_duration(-5), "0秒");
+    }
+
+    #[test]
+    fn state_maps_api_values() {
+        assert_eq!(State::from_api("queued", None), State::Queued);
+        assert_eq!(State::from_api("waiting", None), State::Queued);
+        assert_eq!(State::from_api("in_progress", None), State::Running);
+        assert_eq!(
+            State::from_api("completed", Some("success")),
+            State::Success
+        );
+        assert_eq!(
+            State::from_api("completed", Some("timed_out")),
+            State::Failure
+        );
+        assert_eq!(
+            State::from_api("completed", Some("cancelled")),
+            State::Cancelled
+        );
+    }
+
+    #[test]
+    fn split_log_assigns_lines_to_steps_and_strips_escapes() {
+        let at = |sec: u32| format!("2030-01-01T00:00:{sec:02}Z");
+        let steps = [
+            step(1, "Set up job", "completed", Some("success"), &at(5)),
+            step(2, "Build", "completed", Some("success"), &at(5)),
+            step(3, "Test", "completed", Some("failure"), &at(5)),
+            step(4, "Post Build", "completed", Some("success"), &at(9)),
+            step(5, "Complete job", "completed", Some("success"), &at(9)),
+        ];
+        let raw = "\u{feff}2030-01-01T00:00:05.0Z Current runner version\n\
+                   2030-01-01T00:00:05.0Z ##[group]Runner Image\n\
+                   2030-01-01T00:00:05.1Z ##[group]Run cargo build\n\
+                   2030-01-01T00:00:05.2Z \u{1b}[1m\u{1b}[32mCompiling\u{1b}[0m demo\r\n\
+                   2030-01-01T00:00:05.3Z ##[group]Run cargo test\n\
+                   2030-01-01T00:00:09.0Z ##[error]test failed\n\
+                   2030-01-01T00:00:09.1Z Post job cleanup.\n\
+                   2030-01-01T00:00:09.2Z Cleaning up orphan processes";
+        let log = split_log(raw, &steps);
+
+        assert_eq!(
+            log.steps[&1],
+            vec!["Current runner version", "##[group]Runner Image"]
+        );
+        assert_eq!(
+            log.steps[&2],
+            vec!["##[group]Run cargo build", "Compiling demo"]
+        );
+        assert_eq!(
+            log.steps[&3],
+            vec!["##[group]Run cargo test", "##[error]test failed"]
+        );
+        assert_eq!(log.steps[&4], vec!["Post job cleanup."]);
+        assert_eq!(log.steps[&5], vec!["Cleaning up orphan processes"]);
+        assert_eq!(log.offsets[&3], 4);
+        assert_eq!(log.lines.len(), 8);
+    }
+
+    fn sample_jobs() -> Vec<Job> {
+        vec![Job {
+            id: 10,
+            name: "build".to_string(),
+            status: "completed".to_string(),
+            conclusion: Some("failure".to_string()),
+            started_at: Some("2030-01-01T00:00:00Z".to_string()),
+            completed_at: Some("2030-01-01T00:01:00Z".to_string()),
+            steps: vec![
+                Step {
+                    completed_at: Some("2030-01-01T00:00:20Z".to_string()),
+                    ..step(
+                        1,
+                        "Set up",
+                        "completed",
+                        Some("success"),
+                        "2030-01-01T00:00:00Z",
+                    )
+                },
+                Step {
+                    completed_at: Some("2030-01-01T00:01:00Z".to_string()),
+                    ..step(
+                        2,
+                        "Test",
+                        "completed",
+                        Some("failure"),
+                        "2030-01-01T00:00:20Z",
+                    )
+                },
+            ],
+        }]
+    }
+
+    #[test]
+    fn render_expands_tree_and_tails_step_logs() {
+        let runs = Fetch::Loaded(vec![Run {
+            id: 1,
+            name: Some("CI".to_string()),
+            display_title: "demo change".to_string(),
+            head_branch: Some("feat/x".to_string()),
+            status: "completed".to_string(),
+            conclusion: Some("failure".to_string()),
+            run_started_at: Some("2030-01-01T00:00:00Z".to_string()),
+            updated_at: Some("2030-01-01T00:01:05Z".to_string()),
+            run_number: 7,
+        }]);
+        let jobs = HashMap::from([(1, Fetch::Loaded(sample_jobs()))]);
+        let mut log = JobLog::default();
+        log.steps
+            .insert(2, (0..45).map(|i| format!("line {i}")).collect());
+        let logs = HashMap::from([(10, Fetch::Loaded(log))]);
+        let mut expanded: HashSet<Node> = failure_path(&sample_jobs()).into_iter().collect();
+        expanded.insert(Node::Run(1));
+        let view = View {
+            branch: "feat/x",
+            runs: Some(&runs),
+            jobs: &jobs,
+            logs: &logs,
+            expanded: &expanded,
+            now: parse_timestamp("2030-01-01T00:02:00Z").unwrap(),
+            rate: Some((4990, 5000)),
+            updated_at: parse_timestamp("2030-01-01T00:01:48Z"),
+        };
+        let lines = render(&view);
+        let text: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+
+        assert_eq!(text[0], "CI  feat/x   API 4990/5000   12秒前に更新");
+        assert_eq!(text[1], "▾ ✗ CI #7 feat/x  demo change  失敗  1分05秒");
+        assert_eq!(text[2], "  ▾ ✗ build  失敗  1分00秒");
+        assert_eq!(text[3], "    ▸ ✓ Set up  20秒");
+        assert_eq!(text[4], "    ▾ ✗ Test  40秒");
+        assert_eq!(text[5], "        …（5行省略。o で全文）");
+        assert_eq!(text[6], "        line 5");
+        assert_eq!(*text.last().unwrap(), "        line 44");
+        assert_eq!(lines[4].1.parent, Some(Node::Job(10)));
+        assert_eq!(lines[6].1.node, None);
+        assert_eq!(lines[6].1.step, Some(2));
+    }
+
+    #[test]
+    fn render_reports_loading_and_errors() {
+        let empty_jobs = HashMap::new();
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let failed = Fetch::Failed("gh not found".to_string());
+        let view = View {
+            branch: "main",
+            runs: Some(&failed),
+            jobs: &empty_jobs,
+            logs: &empty_logs,
+            expanded: &expanded,
+            now: 0,
+            rate: None,
+            updated_at: None,
+        };
+        let lines = render(&view);
+        assert_eq!(lines[1].0, "  取得できません: gh not found");
+    }
+
+    #[test]
+    fn parse_http_reads_status_etag_and_body() {
+        let ok = "HTTP/2.0 200 OK\r\nEtag: W/\"abc\"\r\nX-Other: 1\r\n\r\n{\"a\":1}";
+        assert_eq!(
+            parse_http(ok),
+            Some((200, Some("W/\"abc\"".to_string()), "{\"a\":1}"))
+        );
+        let not_modified = "HTTP/2.0 304 Not Modified\r\nEtag: \"x\"\r\n\r\n";
+        assert_eq!(parse_http(not_modified).map(|r| r.0), Some(304));
+        assert_eq!(parse_http(""), None);
+    }
+}
