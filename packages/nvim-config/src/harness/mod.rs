@@ -3,12 +3,14 @@
 
 mod agents;
 mod ci;
+mod git;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 
 use agents::{AGENTS, LineAction, Session, SessionState};
-use ci::model::{CiLine, Node};
+use ci::model::CiLine;
+use git::model::GitLine;
 use nvim_oxi::api::opts::{CreateCommandOpts, ExecOpts, OptionOpts, SetKeymapOpts};
 use nvim_oxi::api::types::Mode;
 use nvim_oxi::api::{self, Buffer, Window};
@@ -17,10 +19,11 @@ use nvim_oxi::{Array, Result};
 const BUFFER_NAME: &str = "harness://agents";
 
 /// 行ごとの操作。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Action {
     Agent(LineAction),
     Ci(CiLine),
+    Git(GitLine),
 }
 
 struct State {
@@ -35,6 +38,12 @@ const HOOKS: ci::Hooks = ci::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
     open_log: |job, lines, offset| report(open_log(job, lines, offset)),
+};
+
+const GIT_HOOKS: git::Hooks = git::Hooks {
+    visible: harness_visible,
+    redraw: || report(render()),
+    cwd: || cwd().ok(),
 };
 
 thread_local! {
@@ -106,13 +115,16 @@ fn open() -> Result<()> {
     api::set_current_buf(&buf)?;
     exec("setlocal nonumber norelativenumber signcolumn=no cursorline nowrap")?;
     ci::init(HOOKS)?;
+    git::init(GIT_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
+    git::refresh(cwd()?);
     render()
 }
 
 /// `r`: Agents欄を描き直し、CIを取り直す。
 fn refresh_all() -> Result<()> {
     ci::refresh(cwd()?);
+    git::refresh(cwd()?);
     render()
 }
 
@@ -198,6 +210,12 @@ fn render() -> Result<()> {
         lines.push(text);
         actions.push(Some(Action::Ci(line)));
     }
+    lines.push(String::new());
+    actions.push(None);
+    for (text, line) in git::lines() {
+        lines.push(text);
+        actions.push(Some(Action::Git(line)));
+    }
     let (agent_lines, agent_actions) = agents::render(&sessions()?);
     lines.push(String::new());
     actions.push(None);
@@ -225,7 +243,7 @@ fn action_under_cursor() -> Result<Option<Action>> {
     Ok(STATE.with_borrow(|state| {
         state
             .as_ref()
-            .and_then(|s| s.actions.get(line.saturating_sub(1)).copied().flatten())
+            .and_then(|s| s.actions.get(line.saturating_sub(1)).cloned().flatten())
     }))
 }
 
@@ -243,44 +261,84 @@ fn activate() -> Result<()> {
             }
             render()
         }
+        Some(Action::Git(GitLine {
+            section: Some(section),
+            ..
+        })) => {
+            git::toggle(section);
+            render()
+        }
+        Some(Action::Git(GitLine {
+            file: Some(path), ..
+        })) => open_file(&path),
         _ => Ok(()),
     }
 }
 
+/// ファイルをハーネスの右側に開く。
+fn open_file(path: &std::path::Path) -> Result<()> {
+    let escaped =
+        api::call_function::<_, String>("fnameescape", (path.to_string_lossy().as_ref(),))?;
+    exec("rightbelow vsplit")?;
+    exec(&format!("edit {escaped}"))
+}
+
 fn expand() -> Result<()> {
-    if let Some(Action::Ci(CiLine {
-        node: Some(node), ..
-    })) = action_under_cursor()?
-    {
-        ci::expand(node);
-        return render();
+    match action_under_cursor()? {
+        Some(Action::Ci(CiLine {
+            node: Some(node), ..
+        })) => ci::expand(node),
+        Some(Action::Git(GitLine {
+            section: Some(section),
+            ..
+        })) => git::expand(section),
+        _ => return Ok(()),
     }
-    Ok(())
+    render()
 }
 
-/// 開いているnodeを畳む。閉じたnodeやログ行では親を畳み、カーソルを親へ移す。
+/// 開いているnodeを畳む。閉じたnodeや子の行では親を畳み、カーソルを親へ移す。
 fn collapse() -> Result<()> {
-    let Some(Action::Ci(line)) = action_under_cursor()? else {
-        return Ok(());
-    };
-    if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
-        ci::collapse(node);
-        return render();
+    match action_under_cursor()? {
+        Some(Action::Ci(line)) => {
+            if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
+                ci::collapse(node);
+                return render();
+            }
+            let Some(parent) = line.parent else {
+                return Ok(());
+            };
+            ci::collapse(parent);
+            render()?;
+            move_cursor_where(
+                |a| matches!(a, Action::Ci(CiLine { node: Some(n), .. }) if *n == parent),
+            )
+        }
+        Some(Action::Git(line)) => {
+            if let Some(section) = line.section.filter(|s| git::is_expanded(*s)) {
+                git::collapse(section);
+                return render();
+            }
+            let Some(parent) = line.parent else {
+                return Ok(());
+            };
+            git::collapse(parent);
+            render()?;
+            move_cursor_where(
+                |a| matches!(a, Action::Git(GitLine { section: Some(s), .. }) if *s == parent),
+            )
+        }
+        _ => Ok(()),
     }
-    let Some(parent) = line.parent else {
-        return Ok(());
-    };
-    ci::collapse(parent);
-    render()?;
-    move_cursor_to(parent)
 }
 
-fn move_cursor_to(node: Node) -> Result<()> {
+/// 条件に合う最初の行へカーソルを移す。
+fn move_cursor_where(found: impl Fn(&Action) -> bool) -> Result<()> {
     let row = STATE.with_borrow(|state| {
         state.as_ref().and_then(|s| {
-            s.actions.iter().position(
-                |a| matches!(a, Some(Action::Ci(CiLine { node: Some(n), .. })) if *n == node),
-            )
+            s.actions
+                .iter()
+                .position(|a| a.as_ref().is_some_and(&found))
         })
     });
     if let Some(row) = row {
