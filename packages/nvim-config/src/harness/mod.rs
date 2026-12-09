@@ -8,6 +8,7 @@ mod diff;
 mod git;
 mod github;
 mod issues;
+mod notifications;
 mod prs;
 mod sessions;
 
@@ -19,6 +20,7 @@ use agents::{AGENTS, LineAction, Session, SessionState};
 use ci::model::CiLine;
 use git::model::GitLine;
 use issues::model::IssueLine;
+use notifications::model::{NotificationLine, Target};
 use nvim_oxi::api::opts::{CreateCommandOpts, ExecOpts, OptionOpts, SetKeymapOpts};
 use nvim_oxi::api::types::Mode;
 use nvim_oxi::api::{self, Buffer, Window};
@@ -36,6 +38,7 @@ enum Action {
     Ci(CiLine),
     Pr(PrLine),
     Issue(IssueLine),
+    Notification(NotificationLine),
     Git(GitLine),
     /// Sessions欄の行。`buf`があれば移動し、なければ`resume`で再開する。
     Session {
@@ -57,6 +60,7 @@ enum Panel {
     Agents,
     Prs,
     Issues,
+    Notifications,
 }
 
 thread_local! {
@@ -105,7 +109,7 @@ fn push_panel(
     }
 }
 
-const HELP: &str = "<CR> 開閉・開く・diff  l 開く  h 閉じる  e ファイルを開く  o ログ全文  m 対象切替（CI・ログ）  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+const HELP: &str = "<CR> 開閉・開く・diff  l 開く  h 閉じる  e ファイルを開く  o ログ全文  m 対象切替（CI・ログ・通知）  x 通知を既読  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
 
 /// CI一覧のStatus列と列見出しの色。syntaxはbuffer-localのため、ハーネスを開くたびに設定し直す。
 /// 他の欄にも同じ記号があるため、記号と状態名の組だけに色を付ける。
@@ -146,6 +150,12 @@ const ISSUE_HOOKS: issues::Hooks = issues::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
     open_detail: |number, lines| report(open_issue(number, lines)),
+    error: |err| api::err_writeln(&format!("Harness: {err}")),
+};
+
+const NOTIFICATION_HOOKS: notifications::Hooks = notifications::Hooks {
+    visible: harness_visible,
+    redraw: || report(render()),
     error: |err| api::err_writeln(&format!("Harness: {err}")),
 };
 
@@ -276,11 +286,13 @@ fn open() -> Result<()> {
     prs::init(PR_HOOKS)?;
     issues::init(ISSUE_HOOKS)?;
     comment::init(COMMENT_HOOKS)?;
+    notifications::init(NOTIFICATION_HOOKS)?;
     git::init(GIT_HOOKS)?;
     sessions::init(SESSION_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
     prs::refresh(cwd()?);
     issues::refresh(cwd()?);
+    notifications::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
     render()
@@ -291,6 +303,7 @@ fn refresh_all() -> Result<()> {
     ci::refresh(cwd()?);
     prs::refresh(cwd()?);
     issues::refresh(cwd()?);
+    notifications::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
     render()
@@ -319,6 +332,7 @@ fn create_buffer() -> Result<Buffer> {
     buf.set_keymap(Mode::Normal, "o", "", &keymap_opts(open_full_log))?;
     buf.set_keymap(Mode::Normal, "e", "", &keymap_opts(edit_file))?;
     buf.set_keymap(Mode::Normal, "m", "", &keymap_opts(toggle_target))?;
+    buf.set_keymap(Mode::Normal, "x", "", &keymap_opts(mark_read))?;
     buf.set_keymap(Mode::Normal, "a", "", &keymap_opts(toggle_all_sessions))?;
     buf.set_keymap(Mode::Normal, "n", "", &keymap_opts(start_new))?;
     buf.set_keymap(Mode::Normal, "r", "", &keymap_opts(refresh_all))?;
@@ -451,6 +465,18 @@ fn render() -> Result<()> {
         issues::lines()
             .into_iter()
             .map(|(text, line)| (text, Some(Action::Issue(line))))
+            .collect(),
+        "",
+    );
+
+    separate(&mut lines, &mut actions);
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Notifications,
+        notifications::lines()
+            .into_iter()
+            .map(|(text, line)| (text, Some(Action::Notification(line))))
             .collect(),
         "",
     );
@@ -646,6 +672,7 @@ fn activate() -> Result<()> {
         Some(Action::Issue(IssueLine {
             number: Some(number),
         })) => show_issue(number),
+        Some(Action::Notification(line)) if line.thread.is_some() => open_notification(&line),
         Some(Action::Git(GitLine {
             section: Some(section),
             ..
@@ -733,6 +760,7 @@ fn collapse() -> Result<()> {
         Some(Action::Agent(_)) => close_panel(Panel::Agents),
         Some(Action::Pr(_)) => close_panel(Panel::Prs),
         Some(Action::Issue(_)) => close_panel(Panel::Issues),
+        Some(Action::Notification(_)) => close_panel(Panel::Notifications),
         Some(Action::Ci(line)) => {
             if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
                 ci::collapse(node);
@@ -902,10 +930,44 @@ fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
     exec("normal! zt")
 }
 
-/// `m`: ログ欄の行ならログの対象、それ以外ならCIの対象を切り替える。
+/// 通知の対象の詳細を開く。ハーネスを開いたリポジトリのPR・Issueだけ開ける。
+fn open_notification(line: &NotificationLine) -> Result<()> {
+    let here = notifications::repository();
+    if line.repository.is_some() && line.repository != here {
+        api::out_write(
+            "Harness: このリポジトリ以外の通知です。そのリポジトリでハーネスを開くと詳細を読めます\n",
+        );
+        return Ok(());
+    }
+    match line.target {
+        Some(Target::Pr(number)) => show_pr(number),
+        Some(Target::Issue(number)) => show_issue(number),
+        None => {
+            api::out_write("Harness: この種類の通知は詳細を開けません\n");
+            Ok(())
+        }
+    }
+}
+
+/// `x`: 通知の行なら既読にする。
+fn mark_read() -> Result<()> {
+    if let Some(Action::Notification(NotificationLine {
+        thread: Some(thread),
+        ..
+    })) = action_under_cursor()?
+    {
+        notifications::mark_read(thread);
+    }
+    Ok(())
+}
+
+/// `m`: ログ欄の行ならログの対象、通知欄なら範囲、それ以外ならCIの対象を切り替える。
 fn toggle_target() -> Result<()> {
     match action_under_cursor()? {
         Some(Action::Git(line)) if line.in_log() => git::cycle_log_target(),
+        Some(Action::Notification(_) | Action::Panel(Panel::Notifications)) => {
+            notifications::cycle_scope()
+        }
         _ => ci::cycle_target(),
     }
     render()
