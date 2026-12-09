@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::model::{self, LOG_LIMIT, Snapshot};
+use super::model::{self, LogRequest, Snapshot};
 
 /// 未commit件数を調べるworktreeの上限。多数あっても負荷が増えすぎないようにする。
 const WORKTREE_STATUS_LIMIT: usize = 20;
@@ -48,7 +48,21 @@ fn worktree_changes(path: &Path) -> Option<usize> {
         .map(|out| out.lines().count())
 }
 
-pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
+/// GitHub側のmainのref。`origin/HEAD`が無ければ`origin/main`、それも無ければ手元の`main`。
+fn main_ref(root: &Path) -> String {
+    if let Ok(out) = git(root, &["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
+        let name = out.trim();
+        if !name.is_empty() && name != "origin/HEAD" {
+            return name.to_string();
+        }
+    }
+    if git(root, &["rev-parse", "--verify", "--quiet", "origin/main"]).is_ok() {
+        return "origin/main".to_string();
+    }
+    "main".to_string()
+}
+
+pub fn snapshot(cwd: &Path, request: LogRequest) -> Result<Snapshot, String> {
     let root = git(cwd, &["rev-parse", "--show-toplevel"])
         .map_err(|_| "gitリポジトリではありません".to_string())?;
     let root = PathBuf::from(root.trim());
@@ -70,11 +84,22 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
     } else {
         HashSet::new()
     };
-    let limit = format!("-n{LOG_LIMIT}");
-    // 空のリポジトリではlogが失敗するため、空として扱う。
-    let log = git(&root, &["log", &limit, "--format=%H%x1f%ct%x1f%s%x1f%D"])
+    let main_ref = main_ref(&root);
+    // 1件多く取り、さらに古いcommitがあるかを確かめる。
+    let limit = format!("-n{}", request.limit + 1);
+    let mut args = vec![
+        "log".to_string(),
+        limit,
+        "--format=%H%x1f%ct%x1f%s%x1f%D".to_string(),
+    ];
+    args.extend(model::log_range(request.target, &main_ref));
+    args.push("--".to_string());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // 空のリポジトリや存在しないmainではlogが失敗するため、空として扱う。
+    let log = git(&root, &args)
         .map(|out| model::parse_log(&out, &unpushed))
         .unwrap_or_default();
+    let (log, log_more) = model::take_page(log, request.limit);
 
     let mut worktrees = model::parse_worktrees(&git(&root, &["worktree", "list", "--porcelain"])?);
     for wt in worktrees.iter_mut().take(WORKTREE_STATUS_LIMIT) {
@@ -87,7 +112,10 @@ pub fn snapshot(cwd: &Path) -> Result<Snapshot, String> {
         disk: disk(&root),
         root,
         status,
+        log_request: request,
+        main_ref,
         log,
+        log_more,
         worktrees,
     })
 }

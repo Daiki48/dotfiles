@@ -38,7 +38,7 @@ struct State {
     actions: Vec<Option<Action>>,
 }
 
-const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m CI対象切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m 対象切替（CI・ログ）  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
 
 /// CI一覧のStatus列と列見出しの色。syntaxはbuffer-localのため、ハーネスを開くたびに設定し直す。
 /// 他の欄にも同じ記号があるため、記号と状態名の組だけに色を付ける。
@@ -464,6 +464,12 @@ fn activate() -> Result<()> {
             render()
         }
         Some(Action::Git(GitLine {
+            load_more: true, ..
+        })) => {
+            git::load_more();
+            render()
+        }
+        Some(Action::Git(GitLine {
             file: Some(file),
             change: Some(change),
             ..
@@ -511,6 +517,9 @@ fn expand() -> Result<()> {
             section: Some(section),
             ..
         })) => git::expand(section),
+        Some(Action::Git(GitLine {
+            load_more: true, ..
+        })) => git::load_more(),
         _ => return Ok(()),
     }
     render()
@@ -609,8 +618,12 @@ fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
     exec("normal! zt")
 }
 
+/// `m`: ログ欄の行ならログの対象、それ以外ならCIの対象を切り替える。
 fn toggle_target() -> Result<()> {
-    ci::cycle_target();
+    match action_under_cursor()? {
+        Some(Action::Git(line)) if line.in_log() => git::cycle_log_target(),
+        _ => ci::cycle_target(),
+    }
     render()
 }
 
