@@ -133,12 +133,45 @@ pub fn show_change(file: &Path, change: &Change) -> Result<()> {
     shown
 }
 
-/// 行を読み取り専用bufferとして新しいtabに表示する。`q`でtabを閉じる。
-pub fn show_text(name: &str, lines: Vec<String>, filetype: &str) -> Result<()> {
+/// 行を読み取り専用bufferとして新しいtabに表示し、そのbufferを返す。`q`でtabを閉じる。
+pub fn show_text(name: &str, lines: Vec<String>, filetype: &str) -> Result<Buffer> {
     let buf = scratch(name, lines, filetype)?;
     exec("tab split")?;
     api::set_current_buf(&buf)?;
-    Ok(())
+    Ok(buf)
+}
+
+/// diffの片側。`lines`が`None`ならその側には存在しない（追加・削除）。
+pub struct Pane<'a> {
+    pub label: &'a str,
+    pub path: &'a str,
+    pub lines: Option<Vec<String>>,
+}
+
+/// 取り出した内容どうしを新しいtabで左右に並べてdiffにする。`name`はbuffer名の接頭辞。
+/// filetypeは変更後のpathから推定する。
+pub fn show_pair(name: &str, before: Pane, after: Pane) -> Result<()> {
+    let filetype = filetype_of(after.path);
+    let side = |pane: Pane| {
+        let label = if pane.lines.is_some() {
+            pane.label
+        } else {
+            "なし"
+        };
+        scratch(
+            &format!("{name}/{label}/{}", pane.path),
+            pane.lines.unwrap_or_default(),
+            &filetype,
+        )
+    };
+    let left = side(before)?;
+    let right = side(after)?;
+    exec("tab split")?;
+    api::set_current_buf(&left)?;
+    exec("diffthis")?;
+    exec("rightbelow vsplit")?;
+    api::set_current_buf(&right)?;
+    exec("diffthis")
 }
 
 /// commitの内容（統計とpatch）を新しいtabに表示する。

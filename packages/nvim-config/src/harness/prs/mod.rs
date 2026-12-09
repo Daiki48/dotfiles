@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use model::{Detail, PrLine, Pull, View};
+use model::{Detail, DetailView, DiffSource, DiffTarget, FilePair, PrLine, Pull, View};
 use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
 use super::ci::model::{Fetch, poll_due};
@@ -46,6 +46,16 @@ enum Response {
         number: u64,
         result: Result<Box<Detail>, String>,
     },
+    Diff {
+        number: u64,
+        result: Result<Diff, String>,
+    },
+}
+
+/// 取得したdiff。
+pub enum Diff {
+    Patch(Vec<String>),
+    File(FilePair),
 }
 
 struct Runtime {
@@ -65,8 +75,10 @@ thread_local! {
 pub struct Hooks {
     pub visible: fn() -> bool,
     pub redraw: fn(),
-    /// 詳細の行を読み取り専用bufferで開く。
-    pub open_detail: fn(u64, Vec<String>),
+    /// 詳細を読み取り専用bufferで開く。
+    pub open_detail: fn(DetailView),
+    /// 取得したdiffを開く。
+    pub open_diff: fn(u64, Diff),
     /// 取得の失敗を知らせる。
     pub error: fn(String),
 }
@@ -172,6 +184,7 @@ fn drain(hooks: Hooks) {
         return;
     }
     let mut open = None;
+    let mut diffs = Vec::new();
     let mut errors = Vec::new();
     PRS.with_borrow_mut(|prs| {
         for response in responses {
@@ -212,13 +225,17 @@ fn drain(hooks: Hooks) {
                     match result {
                         Ok(detail) => {
                             if wanted {
-                                open = Some((number, model::render_detail(&detail, now())));
+                                open = Some(model::detail_view(&detail, now()));
                             }
                             prs.details.insert(number, *detail);
                         }
                         Err(err) => errors.push(format!("PR #{number} を取得できません: {err}")),
                     }
                 }
+                Response::Diff { number, result } => match result {
+                    Ok(diff) => diffs.push((number, diff)),
+                    Err(err) => errors.push(format!("PR #{number} のdiffを作れません: {err}")),
+                },
             }
         }
     });
@@ -226,14 +243,29 @@ fn drain(hooks: Hooks) {
         (hooks.error)(err);
     }
     (hooks.redraw)();
-    if let Some((number, lines)) = open {
-        (hooks.open_detail)(number, lines);
+    if let Some(view) = open {
+        (hooks.open_detail)(view);
+    }
+    for (number, diff) in diffs {
+        (hooks.open_diff)(number, diff);
     }
 }
 
-/// 詳細の行。一覧の更新時刻と同じ版を取得済みなら、その行を返す。
+/// diffを別スレッドで作る。手元に無いcommitは`origin`から取得するため時間がかかることがある。
+pub fn request_diff(source: DiffSource, target: DiffTarget) {
+    let cwd = PRS.with_borrow(|prs| prs.cwd.clone());
+    spawn(move || Response::Diff {
+        number: source.number,
+        result: match &target {
+            DiffTarget::Patch => fetch::patch(&cwd, &source).map(Diff::Patch),
+            DiffTarget::File(path) => fetch::file_pair(&cwd, &source, path).map(Diff::File),
+        },
+    });
+}
+
+/// 詳細。一覧の更新時刻と同じ版を取得済みなら、それを返す。
 /// 未取得か古ければ取得を始め、届いたら`open_detail`で開く。
-pub fn open(number: u64) -> Option<Vec<String>> {
+pub fn open(number: u64) -> Option<DetailView> {
     let (cwd, cached, fetching) = PRS.with_borrow_mut(|prs| {
         let listed = match &prs.list {
             Some(Fetch::Loaded(pulls)) => pulls
@@ -246,7 +278,7 @@ pub fn open(number: u64) -> Option<Vec<String>> {
             .details
             .get(&number)
             .filter(|d| listed.as_deref() == Some(d.updated_at.as_str()))
-            .map(|d| model::render_detail(d, now()));
+            .map(|d| model::detail_view(d, now()));
         // 同じPRを取得中なら、取得を重ねない。
         let fetching = prs.opening == Some(number);
         if cached.is_none() {

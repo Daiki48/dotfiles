@@ -47,7 +47,7 @@ pub const DETAIL_QUERY: &str = "query($owner: String!, $name: String!, $number: 
       number title url state isDraft body createdAt updatedAt
       mergeable reviewDecision
       author { login }
-      baseRefName headRefName
+      baseRefName headRefName baseRefOid headRefOid
       additions deletions changedFiles
       commits(last: 1) { totalCount nodes { commit { statusCheckRollup { state } } } }
       files(first: 100) { totalCount nodes { path additions deletions } }
@@ -121,6 +121,10 @@ pub struct Detail {
     pub base_ref_name: String,
     #[serde(default)]
     pub head_ref_name: String,
+    #[serde(default)]
+    pub base_ref_oid: String,
+    #[serde(default)]
+    pub head_ref_oid: String,
     #[serde(default)]
     pub additions: u64,
     #[serde(default)]
@@ -412,8 +416,50 @@ fn push_body(lines: &mut Vec<String>, body: &str) {
     lines.extend(body);
 }
 
+/// 詳細の行で`<CR>`を押したときに開くdiff。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffTarget {
+    /// PR全体のpatch。
+    Patch,
+    /// 1ファイルの変更前と変更後。pathは変更後のpath。
+    File(String),
+}
+
+/// diffを作るのに必要なPRの情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffSource {
+    pub number: u64,
+    pub base_ref: String,
+    pub base_oid: String,
+    pub head_oid: String,
+}
+
+/// 詳細bufferの内容。`targets`は行番号（0始まり）とdiffの対応。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailView {
+    pub lines: Vec<String>,
+    pub targets: Vec<(usize, DiffTarget)>,
+    pub source: DiffSource,
+}
+
+impl DetailView {
+    pub fn target_at(&self, line: usize) -> Option<&DiffTarget> {
+        self.targets
+            .iter()
+            .find(|(l, _)| *l == line)
+            .map(|(_, target)| target)
+    }
+}
+
 /// 詳細をmarkdownの行にする。コメントとレビューは時刻順に並べる。
+#[cfg(test)]
 pub fn render_detail(detail: &Detail, now: i64) -> Vec<String> {
+    detail_view(detail, now).lines
+}
+
+/// 詳細の行と、diffを開ける行の対応を作る。
+pub fn detail_view(detail: &Detail, now: i64) -> DetailView {
+    let mut targets = Vec::new();
     let mut lines = vec![
         format!("# #{} {}", detail.number, sanitize(&detail.title)),
         String::new(),
@@ -440,6 +486,8 @@ pub fn render_detail(detail: &Detail, now: i64) -> Vec<String> {
             ago(&detail.updated_at, now),
         ),
         format!("- URL: {}", sanitize(&detail.url)),
+        "- diff: ファイルの行で <CR> で左右に比較、「## ファイル」の行で <CR> でPR全体のpatch"
+            .to_string(),
         String::new(),
         "## 本文".to_string(),
     ];
@@ -449,12 +497,14 @@ pub fn render_detail(detail: &Detail, now: i64) -> Vec<String> {
         lines.extend([String::new(), "（本文なし）".to_string()]);
     }
 
+    lines.push(String::new());
+    targets.push((lines.len(), DiffTarget::Patch));
     lines.extend([
-        String::new(),
         format!("## ファイル{}", partial(&detail.files)),
         String::new(),
     ]);
     for file in &detail.files.nodes {
+        targets.push((lines.len(), DiffTarget::File(file.path.clone())));
         lines.push(format!(
             "- {}  +{} -{}",
             sanitize(&file.path),
@@ -518,7 +568,75 @@ pub fn render_detail(detail: &Detail, now: i64) -> Vec<String> {
         lines.push(String::new());
         lines.extend(block);
     }
-    lines
+    DetailView {
+        lines,
+        targets,
+        source: DiffSource {
+            number: detail.number,
+            base_ref: detail.base_ref_name.clone(),
+            base_oid: detail.base_ref_oid.clone(),
+            head_oid: detail.head_ref_oid.clone(),
+        },
+    }
+}
+
+/// `git diff --name-status -z`の1件。renameとcopyでは`old`に元のpathが入る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameStatus {
+    pub status: char,
+    pub old: Option<String>,
+    pub path: String,
+}
+
+/// `git diff --name-status -M -z`の出力を解析する。
+pub fn parse_name_status(text: &str) -> Vec<NameStatus> {
+    let mut fields = text.split('\0').filter(|f| !f.is_empty());
+    let mut entries = Vec::new();
+    while let Some(code) = fields.next() {
+        let status = code.chars().next().unwrap_or('M');
+        let entry = if matches!(status, 'R' | 'C') {
+            let (Some(old), Some(path)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            NameStatus {
+                status,
+                old: Some(old.to_string()),
+                path: path.to_string(),
+            }
+        } else {
+            let Some(path) = fields.next() else {
+                break;
+            };
+            NameStatus {
+                status,
+                old: None,
+                path: path.to_string(),
+            }
+        };
+        entries.push(entry);
+    }
+    entries
+}
+
+/// 1ファイルの比較に使う内容。`None`はその側に存在しないこと（追加・削除）を表す。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilePair {
+    pub path: String,
+    /// 変更前のpath。renameでなければ`path`と同じ。
+    pub old_path: String,
+    pub before: Option<Vec<String>>,
+    pub after: Option<Vec<String>>,
+}
+
+/// `git show`で取り出した内容を行にする。NULを含むものはバイナリとして中身を出さない。
+pub fn content_lines(bytes: &[u8]) -> Vec<String> {
+    if bytes.contains(&0) {
+        return vec!["（バイナリファイルのため内容は表示しません）".to_string()];
+    }
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -702,5 +820,60 @@ mod tests {
         let json = r#"{"data": {"repository": {"pullRequest": null}}}"#;
         let response: DetailResponse = serde_json::from_str(json).unwrap();
         assert!(response.data.repository.unwrap().pull_request.is_none());
+    }
+
+    #[test]
+    fn detail_view_maps_patch_and_file_lines() {
+        let mut detail = sample_detail();
+        detail.base_ref_oid = "b".repeat(40);
+        detail.head_ref_oid = "h".repeat(40);
+        let view = detail_view(&detail, NOW);
+        let patch = view
+            .lines
+            .iter()
+            .position(|l| l.starts_with("## ファイル"))
+            .unwrap();
+        let file = view
+            .lines
+            .iter()
+            .position(|l| l == "- src/a.rs  +10 -2")
+            .unwrap();
+        assert_eq!(view.target_at(patch), Some(&DiffTarget::Patch));
+        assert_eq!(
+            view.target_at(file),
+            Some(&DiffTarget::File("src/a.rs".to_string()))
+        );
+        assert_eq!(view.target_at(0), None);
+        assert_eq!(
+            view.source,
+            DiffSource {
+                number: 7,
+                base_ref: "main".to_string(),
+                base_oid: "b".repeat(40),
+                head_oid: "h".repeat(40),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_name_status_reads_renames_and_plain_entries() {
+        let text = "M\0src/a.rs\0R087\0old name.rs\0new name.rs\0A\0added.txt\0D\0gone.txt\0";
+        let entries = parse_name_status(text);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].path, "src/a.rs");
+        assert_eq!(entries[1].status, 'R');
+        assert_eq!(entries[1].old.as_deref(), Some("old name.rs"));
+        assert_eq!(entries[1].path, "new name.rs");
+        assert_eq!(entries[2].status, 'A');
+        assert_eq!(entries[3].status, 'D');
+    }
+
+    #[test]
+    fn content_lines_hides_binary() {
+        assert_eq!(content_lines(b"a\nb\n"), ["a", "b"]);
+        assert_eq!(
+            content_lines(b"\x89PNG\0\0"),
+            ["（バイナリファイルのため内容は表示しません）"]
+        );
     }
 }
