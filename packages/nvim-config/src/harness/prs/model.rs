@@ -280,7 +280,11 @@ fn pull_cells(pull: &Pull, now: i64) -> [String; COLUMNS.len()] {
 
 /// PR欄の行と、行ごとの位置を返す。
 pub fn render(view: &View) -> Vec<(String, PrLine)> {
-    let mut header = format!("PR  open（更新順、最大{LIST_LIMIT}件。<CR> で詳細）");
+    let count = match view.list {
+        Some(Fetch::Loaded(pulls)) => format!(" {}件", pulls.len()),
+        _ => String::new(),
+    };
+    let mut header = format!("PR  open{count}（更新順、最大{LIST_LIMIT}件。<CR> で詳細）");
     if let Some(t) = view.updated_at {
         header.push_str(&format!("   {}前に更新", format_duration(view.now - t)));
     }
@@ -692,7 +696,7 @@ mod tests {
             ..view(Some(&list))
         });
         let text: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(text[0], "PR  open（更新順、最大10件。<CR> で詳細）");
+        assert_eq!(text[0], "PR  open 2件（更新順、最大10件。<CR> で詳細）");
         assert_eq!(
             text[1],
             "  #    State  Title        Author   Branch         Updated"

@@ -231,6 +231,8 @@ pub enum Node {
     },
     /// 一覧の末尾の「さらに読み込む」。開かずに次の古いrunを取りに行く。
     More,
+    /// 一覧の末尾の「最新N件に戻す」。読み足した古いrunを捨てる。
+    Less,
 }
 
 /// 一覧の末尾から古いrunを足す操作の状態。
@@ -612,13 +614,32 @@ pub fn render(view: &View) -> Vec<(String, CiLine)> {
         More::Failed(err) => Some(format!("▸ さらに読み込めません（Enterで再試行）: {err}")),
         More::Exhausted => None,
     };
+    let has_more = more.is_some();
     if let Some(text) = more {
-        push(&mut lines, separator, EMPTY);
+        push(&mut lines, separator.clone(), EMPTY);
         push(
             &mut lines,
             text,
             CiLine {
                 node: Some(Node::More),
+                ..EMPTY
+            },
+        );
+    }
+    // 読み足した後は、最新のページだけに戻す行を出す。
+    if !view.older.is_empty() {
+        let latest = match view.runs {
+            Some(Fetch::Loaded(latest)) => latest.len(),
+            _ => 0,
+        };
+        if !has_more {
+            push(&mut lines, separator, EMPTY);
+        }
+        push(
+            &mut lines,
+            format!("▴ 最新{latest}件に戻す"),
+            CiLine {
+                node: Some(Node::Less),
                 ..EMPTY
             },
         );
@@ -1171,17 +1192,43 @@ mod tests {
         };
 
         let lines = render_with(&More::Available);
-        let last = lines.last().unwrap();
-        assert_eq!(last.0, "▸ さらに読み込む（2件を表示中）");
-        assert_eq!(last.1.node, Some(Node::More));
+        let more = &lines[lines.len() - 2];
+        assert_eq!(more.0, "▸ さらに読み込む（2件を表示中）");
+        assert_eq!(more.1.node, Some(Node::More));
         assert!(lines.iter().any(|(t, _)| t == "    change 1"));
+        // 読み足した後は、最新のページへ戻す行が末尾に出る。
+        let last = lines.last().unwrap();
+        assert_eq!(last.0, "▴ 最新1件に戻す");
+        assert_eq!(last.1.node, Some(Node::Less));
 
         let failed = render_with(&More::Failed("HTTP 502".to_string()));
-        assert_eq!(failed.last().unwrap().1.node, Some(Node::More));
+        assert_eq!(failed[failed.len() - 2].1.node, Some(Node::More));
 
         let done = render_with(&More::Exhausted);
         assert!(done.iter().all(|(_, l)| l.node != Some(Node::More)));
-        assert_eq!(done.last().unwrap().0, "    change 1");
+        assert_eq!(done.last().unwrap().1.node, Some(Node::Less));
+        assert_eq!(done[done.len() - 3].0, "    change 1");
+    }
+
+    #[test]
+    fn render_hides_less_until_older_runs_are_loaded() {
+        let runs = Fetch::Loaded(vec![run(2, "completed", Some("success"), "main", "push")]);
+        let empty_jobs = HashMap::new();
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let lines = render(&View {
+            branch: "main",
+            runs: Some(&runs),
+            older: &[],
+            more: &More::Available,
+            jobs: &empty_jobs,
+            logs: &empty_logs,
+            expanded: &expanded,
+            now: 0,
+            rate: None,
+            updated_at: None,
+        });
+        assert!(lines.iter().all(|(_, l)| l.node != Some(Node::Less)));
     }
 
     #[test]
