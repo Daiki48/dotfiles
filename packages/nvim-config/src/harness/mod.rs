@@ -74,7 +74,8 @@ const HOOKS: ci::Hooks = ci::Hooks {
 const PR_HOOKS: prs::Hooks = prs::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
-    open_detail: |number, lines| report(open_pr(number, lines)),
+    open_detail: |view| report(open_pr(view)),
+    open_diff: |number, diff| report(open_pr_diff(number, diff)),
     error: |err| api::err_writeln(&format!("Harness: {err}")),
 };
 
@@ -621,14 +622,59 @@ fn open_full_log() -> Result<()> {
 /// PRの詳細を開く。未取得なら取得を始め、届いたら`open_pr`で開く。
 fn show_pr(number: u64) -> Result<()> {
     match prs::open(number) {
-        Some(lines) => open_pr(number, lines),
+        Some(view) => open_pr(view),
         None => render(),
     }
 }
 
-/// PRの詳細をmarkdownとして新しいtabに開く。
-fn open_pr(number: u64, lines: Vec<String>) -> Result<()> {
-    diff::show_text(&format!("harness://pr/{number}"), lines, "markdown")
+/// PRの詳細をmarkdownとして新しいtabに開く。ファイルの行と「## ファイル」の行では、
+/// `<CR>`でdiffを作り始める。
+fn open_pr(view: prs::model::DetailView) -> Result<()> {
+    let number = view.source.number;
+    let mut buf = diff::show_text(
+        &format!("harness://pr/{number}"),
+        view.lines.clone(),
+        "markdown",
+    )?;
+    let opts = SetKeymapOpts::builder()
+        .noremap(true)
+        .silent(true)
+        .nowait(true)
+        .callback(move |()| {
+            let Ok((line, _)) = api::get_current_win().get_cursor() else {
+                return;
+            };
+            let Some(target) = view.target_at(line.saturating_sub(1)) else {
+                return;
+            };
+            api::out_write(format!("Harness: PR #{number} のdiffを作成中…\n"));
+            prs::request_diff(view.source.clone(), target.clone());
+        })
+        .build();
+    buf.set_keymap(Mode::Normal, "<CR>", "", &opts)?;
+    Ok(())
+}
+
+/// 取得したPRのdiffを新しいtabに開く。
+fn open_pr_diff(number: u64, diff: prs::Diff) -> Result<()> {
+    match diff {
+        prs::Diff::Patch(lines) => {
+            diff::show_text(&format!("harness://pr/{number}/patch"), lines, "git").map(|_| ())
+        }
+        prs::Diff::File(pair) => diff::show_pair(
+            &format!("harness://pr/{number}"),
+            diff::Pane {
+                label: "base",
+                path: &pair.old_path,
+                lines: pair.before,
+            },
+            diff::Pane {
+                label: "head",
+                path: &pair.path,
+                lines: pair.after,
+            },
+        ),
+    }
 }
 
 /// ログ全文を読み取り専用bufferで右側に開き、stepの先頭へ移動する。
