@@ -200,7 +200,34 @@ pub fn poll_due(updated_at: Option<i64>, now: i64, interval: i64) -> bool {
 pub enum Node {
     Run(u64),
     Job(u64),
-    Step { job: u64, number: u64 },
+    Step {
+        job: u64,
+        number: u64,
+    },
+    /// 一覧の末尾の「さらに読み込む」。開かずに次の古いrunを取りに行く。
+    More,
+}
+
+/// 一覧の末尾から古いrunを足す操作の状態。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum More {
+    #[default]
+    Available,
+    Loading,
+    Failed(String),
+    /// これ以上古いrunは無い。
+    Exhausted,
+}
+
+/// 最新の一覧の後ろに、読み足した古いrunを並べる。最新の一覧が新しいrunで押し下げられると
+/// 読み足した分と重なるため、重複したrunは最新の一覧の方だけ残す。
+pub fn merge_runs<'a>(latest: &'a [Run], older: &'a [Run]) -> Vec<&'a Run> {
+    let mut seen = HashSet::new();
+    latest
+        .iter()
+        .chain(older)
+        .filter(|r| seen.insert(r.id))
+        .collect()
 }
 
 /// 非同期に取得する値の状態。
@@ -239,6 +266,9 @@ pub const LOG_TAIL: usize = 40;
 pub struct View<'a> {
     pub branch: &'a str,
     pub runs: Option<&'a Fetch<Vec<Run>>>,
+    /// 「さらに読み込む」で足した古いrun。
+    pub older: &'a [Run],
+    pub more: &'a More,
     pub jobs: &'a HashMap<u64, Fetch<Vec<Job>>>,
     pub logs: &'a HashMap<u64, Fetch<JobLog>>,
     pub expanded: &'a HashSet<Node>,
@@ -287,6 +317,36 @@ fn elapsed(started: Option<&str>, completed: Option<&str>, now: i64) -> Option<S
     let start = parse_timestamp(started?)?;
     let end = completed.and_then(parse_timestamp).unwrap_or(now);
     Some(format_duration(end - start))
+}
+
+/// runが実際に動いた時間。最初のjobが始まってから最後のjobが終わるまでで、runnerを待つ
+/// 保留の時間は含めない。jobが未取得なら`…`、どのjobも始まっていなければ`-`とする。
+fn run_duration(state: State, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> String {
+    let jobs = match jobs {
+        None | Some(Fetch::Loading) => return "…".to_string(),
+        Some(Fetch::Failed(_)) => return "-".to_string(),
+        Some(Fetch::Loaded(jobs)) => jobs,
+    };
+    // 保留のjobとスキップしたjobは動いていないため数えない。
+    let ran = || {
+        jobs.iter()
+            .filter(|j| !matches!(j.state(), State::Queued | State::Skipped))
+    };
+    let Some(start) = ran()
+        .filter_map(|j| j.started_at.as_deref().and_then(parse_timestamp))
+        .min()
+    else {
+        return "-".to_string();
+    };
+    let end = if state.is_active() {
+        now
+    } else {
+        ran()
+            .filter_map(|j| j.completed_at.as_deref().and_then(parse_timestamp))
+            .max()
+            .unwrap_or(start)
+    };
+    format_duration(end - start)
 }
 
 /// 端末上の表示幅。日本語などの全角文字を2、それ以外を1と数える。
@@ -457,7 +517,7 @@ pub fn render(view: &View) -> Vec<(String, CiLine)> {
             push(&mut lines, format!("  取得できません: {err}"), EMPTY);
             return lines;
         }
-        Some(Fetch::Loaded(runs)) => runs,
+        Some(Fetch::Loaded(runs)) => merge_runs(runs, view.older),
     };
     if runs.is_empty() {
         push(&mut lines, "  runはありません".to_string(), EMPTY);
@@ -521,6 +581,23 @@ pub fn render(view: &View) -> Vec<(String, CiLine)> {
             render_jobs(&mut lines, view, run.id);
         }
     }
+    let more = match view.more {
+        More::Available => Some(format!("▸ さらに読み込む（{}件を表示中）", runs.len())),
+        More::Loading => Some("  さらに読み込み中…".to_string()),
+        More::Failed(err) => Some(format!("▸ さらに読み込めません（Enterで再試行）: {err}")),
+        More::Exhausted => None,
+    };
+    if let Some(text) = more {
+        push(&mut lines, separator, EMPTY);
+        push(
+            &mut lines,
+            text,
+            CiLine {
+                node: Some(Node::More),
+                ..EMPTY
+            },
+        );
+    }
     lines
 }
 
@@ -533,13 +610,6 @@ const TITLE_WIDTH: usize = 100;
 fn run_cells(run: &Run, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> [String; COLUMNS.len()] {
     let state = run.state_with_jobs(jobs);
     let workflow = run.name.as_deref().unwrap_or("workflow");
-    let time = elapsed(
-        run.run_started_at.as_deref(),
-        (!state.is_active())
-            .then_some(run.updated_at.as_deref())
-            .flatten(),
-        now,
-    );
     [
         format!("{} {}", state.icon(), state.label()),
         truncate(&format!("{workflow} #{}", run.run_number), 24),
@@ -553,7 +623,7 @@ fn run_cells(run: &Run, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> [String; CO
         ),
         truncate(run.head_branch.as_deref().unwrap_or("-"), 32),
         truncate(run.actor.as_ref().map_or("-", |a| a.login.as_str()), 16),
-        time.unwrap_or_else(|| "-".to_string()),
+        run_duration(state, jobs, now),
     ]
 }
 
@@ -842,7 +912,7 @@ mod tests {
             head_branch: Some("feat/x".to_string()),
             status: "completed".to_string(),
             conclusion: Some("failure".to_string()),
-            run_started_at: Some("2030-01-01T00:00:00Z".to_string()),
+            run_started_at: Some("2029-12-31T23:59:20Z".to_string()),
             updated_at: Some("2030-01-01T00:01:05Z".to_string()),
             run_number: 7,
             event: "pull_request".to_string(),
@@ -860,6 +930,8 @@ mod tests {
         let view = View {
             branch: "feat/x",
             runs: Some(&runs),
+            older: &[],
+            more: &More::Exhausted,
             jobs: &jobs,
             logs: &logs,
             expanded: &expanded,
@@ -877,7 +949,7 @@ mod tests {
         );
         assert_eq!(
             text[2],
-            "▾ ✗ 失敗  CI #7     pull_request  feat/x  octocat  1分05秒"
+            "▾ ✗ 失敗  CI #7     pull_request  feat/x  octocat  1分00秒"
         );
         assert_eq!(text[3], "    demo change");
         assert_eq!(lines[1].1, EMPTY);
@@ -931,6 +1003,8 @@ mod tests {
         let view = View {
             branch: "全branch",
             runs: Some(&runs),
+            older: &[],
+            more: &More::Exhausted,
             jobs: &empty_jobs,
             logs: &empty_logs,
             expanded: &expanded,
@@ -956,8 +1030,9 @@ mod tests {
             })
             .collect();
         assert!(workflow_col.windows(2).all(|w| w[0] == w[1]), "{text:?}");
-        assert!(text[2].contains("● 実行中") && text[2].contains("1分00秒"));
-        assert!(text[5].contains("⊘ キャンセル") && text[5].contains("30秒"));
+        // jobを取得するまでDurationは分からない。
+        assert!(text[2].contains("● 実行中") && text[2].ends_with('…'));
+        assert!(text[5].contains("⊘ キャンセル"));
         assert!(text[8].contains("◌ 保留") && text[8].contains("workflow_dispatch"));
     }
 
@@ -985,6 +1060,8 @@ mod tests {
         let view = View {
             branch: "main",
             runs: Some(&runs),
+            older: &[],
+            more: &More::Exhausted,
             jobs: &all_jobs,
             logs: &empty_logs,
             expanded: &expanded,
@@ -993,6 +1070,97 @@ mod tests {
             updated_at: None,
         };
         assert!(render(&view)[2].0.contains("● 実行中"));
+    }
+
+    fn timed_job(status: &str, conclusion: Option<&str>, start: &str, end: Option<&str>) -> Job {
+        Job {
+            id: 1,
+            name: "job".to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            started_at: Some(format!("2030-01-01T00:{start}Z")),
+            completed_at: end.map(|e| format!("2030-01-01T00:{e}Z")),
+            steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn run_duration_counts_only_while_jobs_ran() {
+        let at = |t: &str| parse_timestamp(&format!("2030-01-01T00:{t}Z")).unwrap();
+        // 並列のjobは最初の開始から最後の終了まで。スキップしたjobは数えない。
+        let done = Fetch::Loaded(vec![
+            timed_job("completed", Some("success"), "01:00", Some("02:00")),
+            timed_job("completed", Some("success"), "01:30", Some("03:10")),
+            timed_job("completed", Some("skipped"), "09:00", Some("09:00")),
+        ]);
+        assert_eq!(
+            run_duration(State::Success, Some(&done), at("20:00")),
+            "2分10秒"
+        );
+        // 実行中は今の時刻まで。保留のjobの時刻は使わない。
+        let running = Fetch::Loaded(vec![
+            timed_job("queued", None, "00:10", None),
+            timed_job("in_progress", None, "01:00", None),
+        ]);
+        assert_eq!(
+            run_duration(State::Running, Some(&running), at("01:45")),
+            "45秒"
+        );
+        // どのjobも始まっていない保留のrunは時間を出さない。
+        let queued = Fetch::Loaded(vec![timed_job("queued", None, "00:10", None)]);
+        assert_eq!(run_duration(State::Queued, Some(&queued), at("05:00")), "-");
+        assert_eq!(run_duration(State::Success, None, 0), "…");
+        assert_eq!(run_duration(State::Success, Some(&Fetch::Loading), 0), "…");
+    }
+
+    #[test]
+    fn merge_runs_appends_older_without_duplicates() {
+        let latest = [
+            run(5, "queued", None, "main", "push"),
+            run(4, "queued", None, "main", "push"),
+        ];
+        let older = [
+            run(4, "queued", None, "main", "push"),
+            run(3, "queued", None, "main", "push"),
+        ];
+        let ids: Vec<u64> = merge_runs(&latest, &older).iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![5, 4, 3]);
+    }
+
+    #[test]
+    fn render_offers_more_until_exhausted() {
+        let runs = Fetch::Loaded(vec![run(2, "completed", Some("success"), "main", "push")]);
+        let older = [run(1, "completed", Some("success"), "main", "push")];
+        let empty_jobs = HashMap::new();
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let render_with = |more: &More| {
+            render(&View {
+                branch: "main",
+                runs: Some(&runs),
+                older: &older,
+                more,
+                jobs: &empty_jobs,
+                logs: &empty_logs,
+                expanded: &expanded,
+                now: 0,
+                rate: None,
+                updated_at: None,
+            })
+        };
+
+        let lines = render_with(&More::Available);
+        let last = lines.last().unwrap();
+        assert_eq!(last.0, "▸ さらに読み込む（2件を表示中）");
+        assert_eq!(last.1.node, Some(Node::More));
+        assert!(lines.iter().any(|(t, _)| t == "    change 1"));
+
+        let failed = render_with(&More::Failed("HTTP 502".to_string()));
+        assert_eq!(failed.last().unwrap().1.node, Some(Node::More));
+
+        let done = render_with(&More::Exhausted);
+        assert!(done.iter().all(|(_, l)| l.node != Some(Node::More)));
+        assert_eq!(done.last().unwrap().0, "    change 1");
     }
 
     #[test]
@@ -1012,6 +1180,8 @@ mod tests {
         let view = View {
             branch: "main",
             runs: Some(&failed),
+            older: &[],
+            more: &More::Exhausted,
             jobs: &empty_jobs,
             logs: &empty_logs,
             expanded: &expanded,

@@ -1,6 +1,8 @@
 //! CI欄の状態管理。`gh`は別スレッドで実行し、結果をlibuvのAsyncHandleでメインスレッドへ戻す。
 //! ハーネスが表示されている間は30秒ごとに一覧を取り直し、表示後に始まったrunも拾う。
 //! 実行中・保留のrunがある間は、経過時間を進めるため毎秒再描画する。
+//! 一覧のrunはjobも取得し、Durationをjobが動いた時間で出す。完了したrunのjobは変わらないため
+//! 1回だけ取る。一覧の末尾の「さらに読み込む」で古いrunを足し、更新は最新のページだけ行う。
 
 mod fetch;
 pub mod model;
@@ -12,7 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fetch::{Fetched, Response};
-use model::{CiLine, Fetch, Job, JobLog, Node, Run, Target, View};
+use model::{CiLine, Fetch, Job, JobLog, More, Node, Run, Target, View};
 use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
 /// ハーネスを表示している間の更新間隔（秒）。変化がなければ304でAPI回数を消費しない。
@@ -21,6 +23,7 @@ const POLL_SECONDS: i64 = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Runs,
+    More,
     Jobs(u64),
     Log(u64),
 }
@@ -32,6 +35,10 @@ struct Ci {
     /// 今のbranch名。対象が今のbranchのときに取得し、見出しに使う。
     branch: Option<String>,
     runs: Option<Fetch<Vec<Run>>>,
+    /// 「さらに読み込む」で足した古いrunと、取得済みのページ数（最新のページを除く）。
+    older: Vec<Run>,
+    older_pages: usize,
+    more: More,
     /// `(cwd, branch)`ごとの前回の一覧とETag。304のときに再利用する。
     runs_cache: HashMap<(PathBuf, Option<String>), (String, Vec<Run>)>,
     jobs: HashMap<u64, Fetch<Vec<Job>>>,
@@ -146,7 +153,7 @@ fn request_runs(ci: &mut Ci) {
     spawn(ci, Key::Runs, move || {
         let branch = fetch::resolve_branch(&cwd, target);
         let result = match &branch {
-            Ok(b) => fetch::runs(&cwd, b.as_deref(), etags.get(b).map(String::as_str)),
+            Ok(b) => fetch::runs(&cwd, b.as_deref(), 1, etags.get(b).map(String::as_str)),
             Err(err) => Err(err.clone()),
         };
         vec![
@@ -158,6 +165,48 @@ fn request_runs(ci: &mut Ci) {
             Response::Rate(fetch::rate(&cwd)),
         ]
     });
+}
+
+/// 次の古いページを取りに行く。
+fn request_more(ci: &mut Ci) {
+    if !matches!(ci.runs, Some(Fetch::Loaded(_))) || ci.more == More::Exhausted {
+        return;
+    }
+    let cwd = ci.cwd.clone();
+    let target = ci.target;
+    let page = ci.older_pages + 2;
+    ci.more = More::Loading;
+    spawn(ci, Key::More, move || {
+        let result = fetch::resolve_branch(&cwd, target).and_then(|branch| {
+            let size = fetch::page_size(branch.as_deref());
+            match fetch::runs(&cwd, branch.as_deref(), page, None)? {
+                Fetched::Body { value, .. } => Ok((size, value)),
+                Fetched::NotModified => Ok((size, Vec::new())),
+            }
+        });
+        vec![Response::More {
+            target,
+            page,
+            result,
+        }]
+    });
+}
+
+/// 表示中のrunのうち、jobを取り直すもの。展開中のrunと実行中のrunは毎回、
+/// それ以外はまだ取得していなければ取る。
+fn request_run_jobs(ci: &mut Ci) {
+    let wanted: Vec<u64> = all_runs(ci)
+        .into_iter()
+        .filter(|r| {
+            ci.expanded.contains(&Node::Run(r.id))
+                || r.state().is_active()
+                || !matches!(ci.jobs.get(&r.id), Some(Fetch::Loaded(_)))
+        })
+        .map(|r| r.id)
+        .collect();
+    for run in wanted {
+        request_jobs(ci, run);
+    }
 }
 
 fn request_jobs(ci: &mut Ci, run: u64) {
@@ -218,6 +267,19 @@ fn runs_loaded(ci: &Ci) -> &[Run] {
         Some(Fetch::Loaded(runs)) => runs,
         _ => &[],
     }
+}
+
+/// 最新のページと読み足した古いrun。
+fn all_runs(ci: &Ci) -> Vec<&Run> {
+    model::merge_runs(runs_loaded(ci), &ci.older)
+}
+
+/// 読み足した分を捨て、最新のページだけに戻す。
+fn reset_older(ci: &mut Ci) {
+    ci.older.clear();
+    ci.older_pages = 0;
+    ci.more = More::Available;
+    ci.inflight.remove(&Key::More);
 }
 
 /// 一覧を更新する。展開中のrunのjobも続けて取り直す（変化がなければ304で回数を消費しない）。
@@ -303,14 +365,39 @@ fn apply(ci: &mut Ci, response: Response, open: &mut Option<(u64, Vec<String>, u
                 }
                 (Err(err), Ok(_)) => Fetch::Failed(err.clone()),
             });
-            // 展開中のrunが実行中なら、jobも追いかける。
-            let active: Vec<u64> = runs_loaded(ci)
-                .iter()
-                .filter(|r| ci.expanded.contains(&Node::Run(r.id)))
-                .map(|r| r.id)
-                .collect();
-            for run in active {
-                request_jobs(ci, run);
+            // 最新のページが1ページに満たなければ、それ以上古いrunは無い。
+            if ci.older_pages == 0 && matches!(ci.more, More::Available | More::Exhausted) {
+                let size = fetch::page_size(branch.as_ref().ok().and_then(Option::as_deref));
+                ci.more = if runs_loaded(ci).len() < size {
+                    More::Exhausted
+                } else {
+                    More::Available
+                };
+            }
+            request_run_jobs(ci);
+        }
+        Response::More {
+            target,
+            page,
+            result,
+        } => {
+            ci.inflight.remove(&Key::More);
+            // 取得中に対象が変わった、または読み足しを捨てた後の結果は使わない。
+            if target != ci.target || page != ci.older_pages + 2 {
+                return;
+            }
+            match result {
+                Ok((size, runs)) => {
+                    ci.more = if runs.len() < size {
+                        More::Exhausted
+                    } else {
+                        More::Available
+                    };
+                    ci.older_pages += 1;
+                    ci.older.extend(runs);
+                    request_run_jobs(ci);
+                }
+                Err(err) => ci.more = More::Failed(err),
             }
         }
         Response::Jobs { run, result } => {
@@ -363,7 +450,7 @@ fn apply(ci: &mut Ci, response: Response, open: &mut Option<(u64, Vec<String>, u
 }
 
 fn has_active(ci: &Ci) -> bool {
-    runs_loaded(ci).iter().any(|r| r.state().is_active())
+    all_runs(ci).iter().any(|r| r.state().is_active())
 }
 
 fn tick(hooks: Hooks) {
@@ -391,6 +478,8 @@ pub fn lines() -> Vec<(String, CiLine)> {
         model::render(&View {
             branch: &label,
             runs: ci.runs.as_ref(),
+            older: &ci.older,
+            more: &ci.more,
             jobs: &ci.jobs,
             logs: &ci.logs,
             expanded: &ci.expanded,
@@ -404,12 +493,16 @@ pub fn lines() -> Vec<(String, CiLine)> {
 /// nodeを開く。runならjob、stepならログを取りに行く。
 pub fn expand(node: Node) {
     CI.with_borrow_mut(|ci| {
+        if node == Node::More {
+            request_more(ci);
+            return;
+        }
         if !ci.expanded.insert(node) {
             return;
         }
         match node {
             Node::Run(run) => {
-                let failed = runs_loaded(ci)
+                let failed = all_runs(ci)
                     .iter()
                     .any(|r| r.id == run && r.state() == model::State::Failure);
                 if failed {
@@ -425,7 +518,7 @@ pub fn expand(node: Node) {
                     _ => request_jobs(ci, run),
                 }
             }
-            Node::Job(_) => {}
+            Node::Job(_) | Node::More => {}
             Node::Step { .. } => request_visible_logs(ci),
         }
     });
@@ -446,6 +539,7 @@ pub fn cycle_target() {
     let cwd = CI.with_borrow_mut(|ci| {
         ci.target = ci.target.next();
         ci.runs = None;
+        reset_older(ci);
         ci.cwd.clone()
     });
     refresh(cwd);

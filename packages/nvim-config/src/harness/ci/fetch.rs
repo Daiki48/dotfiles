@@ -5,10 +5,19 @@ use std::process::Command;
 
 use super::model::{Job, JobsResponse, Run, RunsResponse, Target, parse_http};
 
-/// branchを絞ったときに表示するrunの件数。
+/// branchを絞ったときに1回で取得するrunの件数。
 const RUN_LIMIT: usize = 5;
-/// 全branchのときに表示するrunの件数。複数のbranchが混ざるため多めにする。
+/// 全branchのときに1回で取得するrunの件数。複数のbranchが混ざるため多めにする。
 const RUN_LIMIT_ALL: usize = 10;
+
+/// 1回で取得するrunの件数。これより少なければ、それ以上古いrunは無い。
+pub fn page_size(branch: Option<&str>) -> usize {
+    if branch.is_some() {
+        RUN_LIMIT
+    } else {
+        RUN_LIMIT_ALL
+    }
+}
 
 /// ETag付きの取得結果。
 #[derive(Debug)]
@@ -38,6 +47,13 @@ pub enum Response {
     Log {
         job: u64,
         result: Result<String, String>,
+    },
+    /// 「さらに読み込む」で取得した古いrun。
+    More {
+        /// 取得を始めたときの対象。
+        target: Target,
+        page: usize,
+        result: Result<(usize, Vec<Run>), String>,
     },
     Rate(Option<(u64, u64)>),
 }
@@ -110,23 +126,29 @@ fn encode_query(value: &str) -> String {
         .collect()
 }
 
-/// runの一覧を取るAPIのpath。`branch`が`None`ならbranchを絞らない。
-fn runs_path(branch: Option<&str>) -> String {
-    match branch {
+/// runの一覧を取るAPIのpath。`branch`が`None`ならbranchを絞らない。`page`は1始まり。
+fn runs_path(branch: Option<&str>, page: usize) -> String {
+    let size = page_size(branch);
+    let mut path = match branch {
         Some(branch) => format!(
-            "repos/{{owner}}/{{repo}}/actions/runs?branch={}&per_page={RUN_LIMIT}",
+            "repos/{{owner}}/{{repo}}/actions/runs?branch={}&per_page={size}",
             encode_query(branch)
         ),
-        None => format!("repos/{{owner}}/{{repo}}/actions/runs?per_page={RUN_LIMIT_ALL}"),
+        None => format!("repos/{{owner}}/{{repo}}/actions/runs?per_page={size}"),
+    };
+    if page > 1 {
+        path.push_str(&format!("&page={page}"));
     }
+    path
 }
 
 pub fn runs(
     cwd: &Path,
     branch: Option<&str>,
+    page: usize,
     etag: Option<&str>,
 ) -> Result<Fetched<Vec<Run>>, String> {
-    let path = runs_path(branch);
+    let path = runs_path(branch, page);
     api_json(cwd, &path, etag, |body| {
         serde_json::from_str::<RunsResponse>(body)
             .map(|r| r.workflow_runs)
@@ -194,12 +216,24 @@ mod tests {
     #[test]
     fn runs_path_filters_by_branch_only_when_given() {
         assert_eq!(
-            runs_path(Some("feat/a&b")),
+            runs_path(Some("feat/a&b"), 1),
             "repos/{owner}/{repo}/actions/runs?branch=feat/a%26b&per_page=5"
         );
         assert_eq!(
-            runs_path(None),
+            runs_path(None, 1),
             "repos/{owner}/{repo}/actions/runs?per_page=10"
+        );
+    }
+
+    #[test]
+    fn runs_path_adds_page_only_after_first() {
+        assert_eq!(
+            runs_path(None, 3),
+            "repos/{owner}/{repo}/actions/runs?per_page=10&page=3"
+        );
+        assert_eq!(
+            runs_path(Some("main"), 2),
+            "repos/{owner}/{repo}/actions/runs?branch=main&per_page=5&page=2"
         );
     }
 }
