@@ -222,3 +222,11 @@ pub fn collapse(section: Section) {
 pub fn is_expanded(section: Section) -> bool {
     GIT.with_borrow(|git| git.expanded.contains(&section))
 }
+
+/// 取得済みなら未commitの変更件数。
+pub fn change_count() -> Option<usize> {
+    GIT.with_borrow(|git| match &git.state {
+        GitState::Loaded(snapshot) => Some(snapshot.status.changes.len()),
+        _ => None,
+    })
+}

@@ -113,6 +113,30 @@ pub fn render(sessions: &[Session]) -> (Vec<String>, Vec<Option<LineAction>>) {
     (lines, actions)
 }
 
+/// Agents欄を閉じたときの要約。エージェントごとに実行中・終了の数か未起動を出す。
+pub fn summary(sessions: &[Session]) -> String {
+    AGENTS
+        .iter()
+        .enumerate()
+        .map(|(index, agent)| {
+            let own = sessions.iter().filter(|s| s.agent == index);
+            let running = own
+                .clone()
+                .filter(|s| s.state == SessionState::Running)
+                .count();
+            let exited = own.count() - running;
+            let state = match (running, exited) {
+                (0, 0) => "未起動".to_string(),
+                (r, 0) => format!("● {r}"),
+                (0, e) => format!("○ {e}"),
+                (r, e) => format!("● {r} ○ {e}"),
+            };
+            format!("{} {state}", agent.name)
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +189,28 @@ mod tests {
         assert_eq!(actions[3], Some(LineAction::Start { agent: 1 }));
         assert_eq!(actions[4], Some(LineAction::Start { agent: 2 }));
         assert_eq!(actions[0], None);
+    }
+
+    #[test]
+    fn summary_counts_running_and_exited_per_agent() {
+        let sessions = [
+            Session {
+                agent: 0,
+                buf: 1,
+                state: SessionState::Running,
+            },
+            Session {
+                agent: 0,
+                buf: 2,
+                state: SessionState::Exited,
+            },
+            Session {
+                agent: 1,
+                buf: 3,
+                state: SessionState::Exited,
+            },
+        ];
+        assert_eq!(summary(&sessions), "claude ● 1 ○ 1  codex ○ 1  agy 未起動");
+        assert_eq!(summary(&[]), "claude 未起動  codex 未起動  agy 未起動");
     }
 }

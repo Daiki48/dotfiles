@@ -10,6 +10,7 @@ mod prs;
 mod sessions;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use agents::{AGENTS, LineAction, Session, SessionState};
@@ -26,6 +27,8 @@ const BUFFER_NAME: &str = "harness://agents";
 /// 行ごとの操作。
 #[derive(Debug, Clone)]
 enum Action {
+    /// 開閉できる欄の見出し。
+    Panel(Panel),
     Agent(LineAction),
     Ci(CiLine),
     Pr(PrLine),
@@ -42,7 +45,62 @@ struct State {
     actions: Vec<Option<Action>>,
 }
 
-const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m 対象切替（CI・ログ）  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+/// CIの下に並べる、見出しの`<CR>`で開閉できる欄。並び順はこの順。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Panel {
+    Sessions,
+    Git,
+    Agents,
+    Prs,
+}
+
+thread_local! {
+    /// 開いている欄。最初はSessionsだけを開き、他は見出しの要約だけを出す。
+    static OPEN: RefCell<HashSet<Panel>> = RefCell::new(HashSet::from([Panel::Sessions]));
+}
+
+fn is_open(panel: Panel) -> bool {
+    OPEN.with_borrow(|open| open.contains(&panel))
+}
+
+fn set_open(panel: Panel, open: bool) {
+    OPEN.with_borrow_mut(|set| {
+        if open {
+            set.insert(panel);
+        } else {
+            set.remove(&panel);
+        }
+    });
+}
+
+/// 欄を足す。`body`の1行目を開閉の見出しに置き換え、閉じていれば見出しに`summary`を付けて
+/// 本文を省く。
+fn push_panel(
+    lines: &mut Vec<String>,
+    actions: &mut Vec<Option<Action>>,
+    panel: Panel,
+    body: Vec<(String, Option<Action>)>,
+    summary: &str,
+) {
+    let open = is_open(panel);
+    let mut rows = body.into_iter();
+    let title = rows.next().map(|(text, _)| text).unwrap_or_default();
+    let arrow = if open { "▾" } else { "▸" };
+    let mut header = format!("{arrow} {title}");
+    if !open && !summary.is_empty() {
+        header.push_str(&format!("  {summary}"));
+    }
+    lines.push(header);
+    actions.push(Some(Action::Panel(panel)));
+    if open {
+        for (text, action) in rows {
+            lines.push(text);
+            actions.push(action);
+        }
+    }
+}
+
+const HELP: &str = "<CR> 開閉・開く・diff  l 開く  h 閉じる  e ファイルを開く  o ログ全文  m 対象切替（CI・ログ）  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
 
 /// CI一覧のStatus列と列見出しの色。syntaxはbuffer-localのため、ハーネスを開くたびに設定し直す。
 /// 他の欄にも同じ記号があるため、記号と状態名の組だけに色を付ける。
@@ -271,29 +329,65 @@ fn render() -> Result<()> {
         actions.push(None);
     };
 
+    // CIは常に開いて一番上に出す。
     separate(&mut lines, &mut actions);
     for (text, line) in ci::lines() {
         lines.push(text);
         actions.push(Some(Action::Ci(line)));
     }
-    separate(&mut lines, &mut actions);
-    for (text, line) in prs::lines() {
-        lines.push(text);
-        actions.push(Some(Action::Pr(line)));
-    }
-    separate(&mut lines, &mut actions);
-    for (text, line) in git::lines() {
-        lines.push(text);
-        actions.push(Some(Action::Git(line)));
-    }
+
     separate(&mut lines, &mut actions);
     let (session_lines, session_actions) = session_section()?;
-    lines.extend(session_lines);
-    actions.extend(session_actions);
+    let count = session_actions
+        .iter()
+        .filter(|a| matches!(a, Some(Action::Session { .. })))
+        .count();
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Sessions,
+        session_lines.into_iter().zip(session_actions).collect(),
+        &format!("{count}件"),
+    );
+
     separate(&mut lines, &mut actions);
-    let (agent_lines, agent_actions) = agents::render(&sessions()?);
-    lines.extend(agent_lines);
-    actions.extend(agent_actions.into_iter().map(|a| a.map(Action::Agent)));
+    let changes = git::change_count().map_or(String::new(), |n| format!("変更 {n}件"));
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Git,
+        git::lines()
+            .into_iter()
+            .map(|(text, line)| (text, Some(Action::Git(line))))
+            .collect(),
+        &changes,
+    );
+
+    separate(&mut lines, &mut actions);
+    let sessions = sessions()?;
+    let (agent_lines, agent_actions) = agents::render(&sessions);
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Agents,
+        agent_lines
+            .into_iter()
+            .zip(agent_actions.into_iter().map(|a| a.map(Action::Agent)))
+            .collect(),
+        &agents::summary(&sessions),
+    );
+
+    separate(&mut lines, &mut actions);
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Prs,
+        prs::lines()
+            .into_iter()
+            .map(|(text, line)| (text, Some(Action::Pr(line))))
+            .collect(),
+        "",
+    );
     separate(&mut lines, &mut actions);
     lines.push(HELP.to_string());
     actions.push(None);
@@ -464,6 +558,10 @@ fn action_under_cursor() -> Result<Option<Action>> {
 
 fn activate() -> Result<()> {
     match action_under_cursor()? {
+        Some(Action::Panel(panel)) => {
+            set_open(panel, !is_open(panel));
+            render()
+        }
         Some(Action::Agent(LineAction::Open { buf, .. })) => focus_buffer(Buffer::from(buf)),
         Some(Action::Agent(LineAction::Start { agent })) => start(agent),
         Some(Action::Ci(CiLine {
@@ -533,6 +631,7 @@ fn open_file(path: &std::path::Path) -> Result<()> {
 
 fn expand() -> Result<()> {
     match action_under_cursor()? {
+        Some(Action::Panel(panel)) => set_open(panel, true),
         Some(Action::Pr(PrLine {
             number: Some(number),
         })) => return show_pr(number),
@@ -554,6 +653,13 @@ fn expand() -> Result<()> {
 /// 開いているnodeを畳む。閉じたnodeや子の行では親を畳み、カーソルを親へ移す。
 fn collapse() -> Result<()> {
     match action_under_cursor()? {
+        Some(Action::Panel(panel)) => {
+            set_open(panel, false);
+            render()
+        }
+        Some(Action::Session { .. }) => close_panel(Panel::Sessions),
+        Some(Action::Agent(_)) => close_panel(Panel::Agents),
+        Some(Action::Pr(_)) => close_panel(Panel::Prs),
         Some(Action::Ci(line)) => {
             if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
                 ci::collapse(node);
@@ -574,7 +680,7 @@ fn collapse() -> Result<()> {
                 return render();
             }
             let Some(parent) = line.parent else {
-                return Ok(());
+                return close_panel(Panel::Git);
             };
             git::collapse(parent);
             render()?;
@@ -584,6 +690,13 @@ fn collapse() -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// 欄を閉じ、カーソルをその見出しへ移す。
+fn close_panel(panel: Panel) -> Result<()> {
+    set_open(panel, false);
+    render()?;
+    move_cursor_where(|a| matches!(a, Action::Panel(p) if *p == panel))
 }
 
 /// 条件に合う最初の行へカーソルを移す。

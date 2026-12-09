@@ -498,6 +498,10 @@ pub fn expand(node: Node) {
             request_more(ci);
             return;
         }
+        if node == Node::Less {
+            reset_older(ci);
+            return;
+        }
         if !ci.expanded.insert(node) {
             return;
         }
@@ -519,7 +523,7 @@ pub fn expand(node: Node) {
                     _ => request_jobs(ci, run),
                 }
             }
-            Node::Job(_) | Node::More => {}
+            Node::Job(_) | Node::More | Node::Less => {}
             Node::Step { .. } => request_visible_logs(ci),
         }
     });
