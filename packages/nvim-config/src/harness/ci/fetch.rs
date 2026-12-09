@@ -1,9 +1,10 @@
 //! `gh`と`git`を別スレッドで実行し、結果を返す。Neovim APIには触れない。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
-use super::model::{Job, JobsResponse, Run, RunsResponse, Target, parse_http};
+use super::model::{Job, JobsResponse, Run, RunsResponse, Target, mark_tags, parse_http};
 
 /// branchを絞ったときに1回で取得するrunの件数。
 const RUN_LIMIT: usize = 5;
@@ -142,6 +143,20 @@ fn runs_path(branch: Option<&str>, page: usize) -> String {
     path
 }
 
+/// 手元のタグ名。取得できなければ空とし、タグのpushを`push`のまま表示する。
+fn local_tags(cwd: &Path) -> HashSet<String> {
+    run(cwd, "git", &["--no-optional-locks", "tag", "--list"])
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn runs(
     cwd: &Path,
     branch: Option<&str>,
@@ -150,9 +165,11 @@ pub fn runs(
 ) -> Result<Fetched<Vec<Run>>, String> {
     let path = runs_path(branch, page);
     api_json(cwd, &path, etag, |body| {
-        serde_json::from_str::<RunsResponse>(body)
+        let mut runs = serde_json::from_str::<RunsResponse>(body)
             .map(|r| r.workflow_runs)
-            .map_err(|err| format!("応答を解釈できません: {err}"))
+            .map_err(|err| format!("応答を解釈できません: {err}"))?;
+        mark_tags(&mut runs, &local_tags(cwd));
+        Ok(runs)
     })
 }
 

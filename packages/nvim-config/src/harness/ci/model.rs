@@ -33,6 +33,31 @@ pub struct Run {
     pub event: String,
     #[serde(default)]
     pub actor: Option<Actor>,
+    /// タグのpushで起動したrun。APIの応答には無いため、手元のタグと照合して付ける。
+    #[serde(skip)]
+    pub tag: bool,
+}
+
+impl Run {
+    /// Event列の表示。タグのpushは、branchへのpushと見分けられるようにする。
+    pub fn event_label(&self) -> &str {
+        match self.event.as_str() {
+            "" => "-",
+            "push" if self.tag => "push (tag)",
+            event => event,
+        }
+    }
+}
+
+/// タグのpushで起動したrunに印を付ける。タグのpushでは`head_branch`にタグ名が入る。
+pub fn mark_tags(runs: &mut [Run], tags: &HashSet<String>) {
+    for run in runs {
+        run.tag = run.event == "push"
+            && run
+                .head_branch
+                .as_ref()
+                .is_some_and(|name| tags.contains(name));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -613,14 +638,8 @@ fn run_cells(run: &Run, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> [String; CO
     [
         format!("{} {}", state.icon(), state.label()),
         truncate(&format!("{workflow} #{}", run.run_number), 24),
-        truncate(
-            if run.event.is_empty() {
-                "-"
-            } else {
-                &run.event
-            },
-            20,
-        ),
+        // GitHubのevent名で最も長い`pull_request_review_comment`（27文字）も切らずに出す。
+        truncate(run.event_label(), 28),
         truncate(run.head_branch.as_deref().unwrap_or("-"), 32),
         truncate(run.actor.as_ref().map_or("-", |a| a.login.as_str()), 16),
         run_duration(state, jobs, now),
@@ -919,6 +938,7 @@ mod tests {
             actor: Some(Actor {
                 login: "octocat".to_string(),
             }),
+            tag: false,
         }]);
         let jobs = HashMap::from([(1, Fetch::Loaded(sample_jobs()))]);
         let mut log = JobLog::default();
@@ -981,6 +1001,7 @@ mod tests {
             actor: Some(Actor {
                 login: "octocat".to_string(),
             }),
+            tag: false,
         }
     }
 
@@ -1224,5 +1245,62 @@ mod tests {
         let not_modified = "HTTP/2.0 304 Not Modified\r\nEtag: \"x\"\r\n\r\n";
         assert_eq!(parse_http(not_modified).map(|r| r.0), Some(304));
         assert_eq!(parse_http(""), None);
+    }
+
+    #[test]
+    fn event_label_marks_tag_pushes_and_keeps_other_events() {
+        let tags = HashSet::from(["v1.2.0".to_string()]);
+        let mut runs = vec![
+            run(1, "completed", Some("success"), "v1.2.0", "push"),
+            run(2, "completed", Some("success"), "main", "push"),
+            // タグと同じ名前でも、push以外のeventはタグのpushではない。
+            run(
+                3,
+                "completed",
+                Some("success"),
+                "v1.2.0",
+                "workflow_dispatch",
+            ),
+            run(4, "completed", Some("success"), "main", "schedule"),
+            run(5, "completed", Some("success"), "main", ""),
+        ];
+        mark_tags(&mut runs, &tags);
+        let labels: Vec<&str> = runs.iter().map(Run::event_label).collect();
+        assert_eq!(
+            labels,
+            ["push (tag)", "push", "workflow_dispatch", "schedule", "-"]
+        );
+    }
+
+    #[test]
+    fn render_shows_long_event_names_without_truncation() {
+        let runs = Fetch::Loaded(vec![run(
+            1,
+            "completed",
+            Some("success"),
+            "main",
+            "pull_request_review_comment",
+        )]);
+        let empty_jobs = HashMap::new();
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let view = View {
+            branch: "main",
+            runs: Some(&runs),
+            older: &[],
+            more: &More::Exhausted,
+            jobs: &empty_jobs,
+            logs: &empty_logs,
+            expanded: &expanded,
+            now: 0,
+            rate: None,
+            updated_at: None,
+        };
+        let lines = render(&view);
+        assert!(
+            lines
+                .iter()
+                .any(|(text, _)| text.contains("pull_request_review_comment"))
+        );
     }
 }
