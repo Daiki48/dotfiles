@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use model::{GitLine, GitState, Section, Snapshot};
+use model::{GitLine, GitState, LOG_FIRST, LOG_MORE, LogRequest, Section, Snapshot};
 use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
 use super::ci::now;
@@ -21,6 +21,8 @@ const REFRESH_SECONDS: i64 = 5;
 struct Git {
     cwd: PathBuf,
     state: GitState,
+    /// ログの取得条件。取得中に変わっても、次の取得から反映する。
+    log: LogRequest,
     expanded: HashSet<Section>,
     inflight: bool,
     updated_at: Option<i64>,
@@ -31,6 +33,7 @@ impl Default for Git {
         Self {
             cwd: PathBuf::new(),
             state: GitState::Loading,
+            log: LogRequest::default(),
             // 変更の一覧は最初から開いておく。
             expanded: HashSet::from([Section::Changes]),
             inflight: false,
@@ -39,7 +42,7 @@ impl Default for Git {
     }
 }
 
-type Message = (PathBuf, Result<Snapshot, String>);
+type Message = (PathBuf, LogRequest, Result<Snapshot, String>);
 
 struct Runtime {
     sender: Sender<Message>,
@@ -106,18 +109,18 @@ pub fn refresh(cwd: PathBuf) {
             git.state = GitState::Loading;
         }
         if git.inflight {
-            return false;
+            return None;
         }
         git.inflight = true;
         git.updated_at = Some(now());
-        true
+        Some(git.log)
     });
-    if !start {
+    let Some(request) = start else {
         return;
-    }
+    };
     std::thread::spawn(move || {
-        let result = fetch::snapshot(&cwd);
-        let _ = sender.send((cwd, result));
+        let result = fetch::snapshot(&cwd, request);
+        let _ = sender.send((cwd, request, result));
         let _ = wake.send();
     });
 }
@@ -134,10 +137,14 @@ fn drain(hooks: Hooks) {
     let changed = GIT.with_borrow_mut(|git| {
         git.inflight = false;
         let mut changed = false;
-        for (cwd, result) in messages {
+        for (cwd, request, result) in messages {
             // 取得中にcwdが変わった場合、古い結果は捨てる。
             if cwd != git.cwd {
                 continue;
+            }
+            // 取得中にログの条件が変わった場合も表示には使うが、すぐ取り直す。
+            if request != git.log {
+                git.updated_at = None;
             }
             let state = match result {
                 Ok(snapshot) => GitState::Loaded(Box::new(snapshot)),
@@ -168,7 +175,28 @@ fn tick(hooks: Hooks) {
 /// Git欄の行。
 pub fn lines() -> Vec<(String, GitLine)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    GIT.with_borrow(|git| model::render(&git.state, &git.expanded, now(), home.as_deref()))
+    GIT.with_borrow(|git| model::render(&git.state, git.log, &git.expanded, now(), home.as_deref()))
+}
+
+/// `m`: ログの対象を切り替え、最初の件数から取り直す。
+pub fn cycle_log_target() {
+    let cwd = GIT.with_borrow_mut(|git| {
+        git.log = LogRequest {
+            target: git.log.target.next(),
+            limit: LOG_FIRST,
+        };
+        git.cwd.clone()
+    });
+    refresh(cwd);
+}
+
+/// 「さらに読み込む」: 古いcommitを足して取り直す。
+pub fn load_more() {
+    let cwd = GIT.with_borrow_mut(|git| {
+        git.log.limit += LOG_MORE;
+        git.cwd.clone()
+    });
+    refresh(cwd);
 }
 
 pub fn toggle(section: Section) {

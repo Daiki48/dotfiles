@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 use crate::harness::ci::model::format_duration;
 
-/// 表示するcommitの件数。
-pub const LOG_LIMIT: usize = 10;
+/// 最初に表示するcommitの件数。
+pub const LOG_FIRST: usize = 10;
+/// 「さらに読み込む」で足すcommitの件数。
+pub const LOG_MORE: usize = 20;
 
 /// ディスク使用率の警告しきい値（%）。
 const DISK_WARN: u32 = 90;
@@ -114,12 +116,82 @@ pub struct Disk {
     pub available_kb: u64,
 }
 
+/// ログに出すcommitの範囲。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogTarget {
+    /// 今のbranch（HEAD）の履歴。
+    #[default]
+    Current,
+    /// GitHub側のmain（`origin/HEAD`）の履歴。
+    Main,
+    /// 手元とremoteの全branchの履歴。
+    All,
+}
+
+impl LogTarget {
+    pub fn next(self) -> Self {
+        match self {
+            LogTarget::Current => LogTarget::Main,
+            LogTarget::Main => LogTarget::All,
+            LogTarget::All => LogTarget::Current,
+        }
+    }
+
+    /// 見出しに出す対象と、`m`の切替先。`branch`は今のbranch名、`main`はmainのref。
+    pub fn label(self, branch: &str, main: &str) -> String {
+        match self {
+            LogTarget::Current => format!("今のbranch {branch}（m で{main}）"),
+            LogTarget::Main => format!("{main}（m で全branch）"),
+            LogTarget::All => "全branch（m で今のbranch）".to_string(),
+        }
+    }
+}
+
+/// ログの取得条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogRequest {
+    pub target: LogTarget,
+    /// 取得するcommitの件数。
+    pub limit: usize,
+}
+
+impl Default for LogRequest {
+    fn default() -> Self {
+        Self {
+            target: LogTarget::default(),
+            limit: LOG_FIRST,
+        }
+    }
+}
+
+/// `git log`に渡す範囲の引数。`main`はmainのref。
+pub fn log_range(target: LogTarget, main: &str) -> Vec<String> {
+    match target {
+        LogTarget::Current => vec!["HEAD".to_string()],
+        LogTarget::Main => vec![main.to_string()],
+        LogTarget::All => vec!["--branches".to_string(), "--remotes".to_string()],
+    }
+}
+
+/// `limit + 1`件まで取得したlogを`limit`件に切り詰め、さらに古いcommitがあるかを返す。
+pub fn take_page(mut log: Vec<Commit>, limit: usize) -> (Vec<Commit>, bool) {
+    let more = log.len() > limit;
+    log.truncate(limit);
+    (log, more)
+}
+
 /// 1回の取得結果。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub root: PathBuf,
     pub status: Status,
+    /// `log`を取得した条件。
+    pub log_request: LogRequest,
+    /// mainのref（`origin/main`など）。
+    pub main_ref: String,
     pub log: Vec<Commit>,
+    /// `log`より古いcommitがある。
+    pub log_more: bool,
     pub worktrees: Vec<Worktree>,
     pub disk: Option<Disk>,
 }
@@ -145,6 +217,15 @@ pub struct GitLine {
     pub change: Option<Change>,
     /// `<CR>`で内容を表示するcommit。
     pub commit: Option<String>,
+    /// ログ末尾の「さらに読み込む」。
+    pub load_more: bool,
+}
+
+impl GitLine {
+    /// ログ欄の見出し・commit・「さらに読み込む」の行。`m`でログの対象を切り替える。
+    pub fn in_log(&self) -> bool {
+        self.section == Some(Section::Log) || self.parent == Some(Section::Log)
+    }
 }
 
 const EMPTY: GitLine = GitLine {
@@ -153,6 +234,7 @@ const EMPTY: GitLine = GitLine {
     file: None,
     change: None,
     commit: None,
+    load_more: false,
 };
 
 /// `git status --porcelain=v2 --branch`を解析する。
@@ -346,8 +428,10 @@ pub enum GitState {
 }
 
 /// Git欄の行と、行ごとの位置を返す。
+/// `request`は今の取得条件。取得済みの`snapshot.log_request`と違えば取得中として表示する。
 pub fn render(
     state: &GitState,
+    request: LogRequest,
     expanded: &HashSet<Section>,
     now: i64,
     home: Option<&std::path::Path>,
@@ -421,20 +505,44 @@ pub fn render(
 
     // ログ
     let open = expanded.contains(&Section::Log);
-    let unpushed = snapshot.log.iter().filter(|c| c.unpushed).count();
-    lines.push((
-        format!(
-            "  {} ログ  直近{}件（↑ 未push {}件）",
-            arrow(open),
-            snapshot.log.len(),
-            unpushed
-        ),
-        GitLine {
-            section: Some(Section::Log),
-            ..EMPTY
-        },
-    ));
-    if open {
+    let fetched = snapshot.log_request;
+    let label = request
+        .target
+        .label(branch.head.as_deref().unwrap_or("HEAD"), &snapshot.main_ref);
+    let log_line = GitLine {
+        parent: Some(Section::Log),
+        ..EMPTY
+    };
+    if fetched.target != request.target {
+        lines.push((
+            format!("  {} ログ  {label}", arrow(open)),
+            GitLine {
+                section: Some(Section::Log),
+                ..EMPTY
+            },
+        ));
+        if open {
+            lines.push(("      取得中…".to_string(), log_line.clone()));
+        }
+    } else {
+        let unpushed = snapshot.log.iter().filter(|c| c.unpushed).count();
+        lines.push((
+            format!(
+                "  {} ログ  {label}  {}件（↑ 未push {}件）",
+                arrow(open),
+                snapshot.log.len(),
+                unpushed
+            ),
+            GitLine {
+                section: Some(Section::Log),
+                ..EMPTY
+            },
+        ));
+    }
+    if open && fetched.target == request.target {
+        if snapshot.log.is_empty() {
+            lines.push(("      commitはありません".to_string(), log_line.clone()));
+        }
         for commit in &snapshot.log {
             let mark = if commit.unpushed { "↑" } else { " " };
             let mut text = format!(
@@ -449,9 +557,19 @@ pub fn render(
             lines.push((
                 text,
                 GitLine {
-                    parent: Some(Section::Log),
                     commit: Some(commit.sha.clone()),
-                    ..EMPTY
+                    ..log_line.clone()
+                },
+            ));
+        }
+        if fetched.limit < request.limit {
+            lines.push(("      さらに読み込み中…".to_string(), log_line.clone()));
+        } else if snapshot.log_more {
+            lines.push((
+                format!("      ▸ さらに読み込む（{}件を表示中）", snapshot.log.len()),
+                GitLine {
+                    load_more: true,
+                    ..log_line.clone()
                 },
             ));
         }
@@ -669,6 +787,8 @@ mod tests {
                 "# branch.head feat/x\n# branch.upstream origin/feat/x\n# branch.ab +1 -0\n\
                  1 M. N... 100644 100644 100644 aaa bbb src/lib.rs\n",
             ),
+            log_request: LogRequest::default(),
+            main_ref: "origin/main".to_string(),
             log: vec![Commit {
                 sha: "abcdef1234".to_string(),
                 time: 0,
@@ -676,6 +796,7 @@ mod tests {
                 refs: String::new(),
                 unpushed: true,
             }],
+            log_more: false,
             worktrees: vec![
                 Worktree {
                     path: PathBuf::from("/home/user/repo"),
@@ -700,6 +821,7 @@ mod tests {
         let expanded = HashSet::from([Section::Changes, Section::Log, Section::Worktrees]);
         let lines = render(
             &GitState::Loaded(Box::new(snapshot)),
+            LogRequest::default(),
             &expanded,
             3_720,
             Some(std::path::Path::new("/home/user")),
@@ -716,7 +838,10 @@ mod tests {
             lines[2].1.file.as_deref(),
             Some(std::path::Path::new("/home/user/repo/src/lib.rs"))
         );
-        assert_eq!(text[3], "  ▾ ログ  直近1件（↑ 未push 1件）");
+        assert_eq!(
+            text[3],
+            "  ▾ ログ  今のbranch feat/x（m でorigin/main）  1件（↑ 未push 1件）"
+        );
         assert_eq!(text[4], "      ↑ abcdef1  1時間02分前  add feature");
         assert_eq!(text[5], "  ▾ Worktree  2件（変更あり 1 / locked 1）");
         assert_eq!(text[6], "      * ~/repo  feat/x  変更 1");
@@ -733,6 +858,7 @@ mod tests {
         };
         let lines = render(
             &GitState::Loaded(Box::new(snapshot)),
+            LogRequest::default(),
             &HashSet::new(),
             0,
             None,
@@ -740,5 +866,115 @@ mod tests {
         assert_eq!(lines[0].0, "Git  topic  upstreamなし（未push）");
         assert_eq!(lines[1].1.section, Some(Section::Changes));
         assert_eq!(lines.len(), 4);
+    }
+
+    fn commit(sha: &str) -> Commit {
+        Commit {
+            sha: sha.to_string(),
+            time: 0,
+            subject: format!("commit {sha}"),
+            refs: String::new(),
+            unpushed: false,
+        }
+    }
+
+    /// ログ欄だけを開いて描画し、ログ欄の行を返す。
+    fn render_log(snapshot: Snapshot, request: LogRequest) -> Vec<(String, GitLine)> {
+        render(
+            &GitState::Loaded(Box::new(snapshot)),
+            request,
+            &HashSet::from([Section::Log]),
+            0,
+            None,
+        )
+        .into_iter()
+        .filter(|(_, line)| line.in_log())
+        .collect()
+    }
+
+    #[test]
+    fn log_target_cycles_and_selects_range() {
+        assert_eq!(LogTarget::Current.next(), LogTarget::Main);
+        assert_eq!(LogTarget::Main.next(), LogTarget::All);
+        assert_eq!(LogTarget::All.next(), LogTarget::Current);
+        assert_eq!(log_range(LogTarget::Current, "origin/main"), ["HEAD"]);
+        assert_eq!(log_range(LogTarget::Main, "origin/main"), ["origin/main"]);
+        assert_eq!(
+            log_range(LogTarget::All, "origin/main"),
+            ["--branches", "--remotes"]
+        );
+    }
+
+    #[test]
+    fn take_page_reports_older_commits_beyond_limit() {
+        let log = vec![commit("a"), commit("b"), commit("c")];
+        let (page, more) = take_page(log.clone(), 2);
+        assert_eq!(page.len(), 2);
+        assert!(more);
+        let (page, more) = take_page(log, 3);
+        assert_eq!(page.len(), 3);
+        assert!(!more);
+    }
+
+    #[test]
+    fn render_log_offers_more_and_shows_loading_while_fetching_more() {
+        let snapshot = Snapshot {
+            status: parse_status("# branch.head topic\n"),
+            log_request: LogRequest {
+                target: LogTarget::Main,
+                limit: 2,
+            },
+            main_ref: "origin/main".to_string(),
+            log: vec![commit("a"), commit("b")],
+            log_more: true,
+            ..Snapshot::default()
+        };
+        let fetched = snapshot.log_request;
+
+        let lines = render_log(snapshot.clone(), fetched);
+        assert_eq!(
+            lines[0].0,
+            "  ▾ ログ  origin/main（m で全branch）  2件（↑ 未push 0件）"
+        );
+        let last = lines.last().unwrap();
+        assert_eq!(last.0, "      ▸ さらに読み込む（2件を表示中）");
+        assert!(last.1.load_more);
+
+        let more = LogRequest {
+            limit: fetched.limit + LOG_MORE,
+            ..fetched
+        };
+        let lines = render_log(snapshot.clone(), more);
+        assert_eq!(lines.last().unwrap().0, "      さらに読み込み中…");
+        assert!(!lines.last().unwrap().1.load_more);
+
+        let exhausted = Snapshot {
+            log_more: false,
+            ..snapshot
+        };
+        let lines = render_log(exhausted, fetched);
+        assert!(lines.iter().all(|(_, line)| !line.load_more));
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn render_log_hides_stale_commits_after_switching_target() {
+        let snapshot = Snapshot {
+            status: parse_status("# branch.head topic\n"),
+            main_ref: "origin/main".to_string(),
+            log: vec![commit("a")],
+            ..Snapshot::default()
+        };
+        let request = LogRequest {
+            target: LogTarget::All,
+            limit: LOG_FIRST,
+        };
+        let lines = render_log(snapshot, request);
+        let text: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            text,
+            ["  ▾ ログ  全branch（m で今のbranch）", "      取得中…"]
+        );
+        assert!(lines.iter().all(|(_, line)| line.commit.is_none()));
     }
 }
