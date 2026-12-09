@@ -133,6 +133,14 @@ pub fn show_change(file: &Path, change: &Change) -> Result<()> {
     shown
 }
 
+/// 行を読み取り専用bufferとして新しいtabに表示する。`q`でtabを閉じる。
+pub fn show_text(name: &str, lines: Vec<String>, filetype: &str) -> Result<()> {
+    let buf = scratch(name, lines, filetype)?;
+    exec("tab split")?;
+    api::set_current_buf(&buf)?;
+    Ok(())
+}
+
 /// commitの内容（統計とpatch）を新しいtabに表示する。
 pub fn show_commit(cwd: &Path, sha: &str) -> Result<()> {
     let lines = git_show(

@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fetch::{Fetched, Response};
+use super::github::Fetched;
+use fetch::Response;
 use model::{CiLine, Fetch, Job, JobLog, More, Node, Run, Target, View};
 use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
@@ -562,4 +563,9 @@ pub fn full_log(job: u64, step: Option<u64>) -> Option<(Vec<String>, usize)> {
         request_log(ci, job);
         None
     })
+}
+
+/// 最後に取得したREST APIの残り回数と上限。
+pub fn rate() -> Option<(u64, u64)> {
+    CI.with_borrow(|ci| ci.rate)
 }

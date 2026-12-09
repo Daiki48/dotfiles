@@ -400,7 +400,7 @@ pub fn display_width(text: &str) -> usize {
 }
 
 /// 表示幅が`max`を超える場合、末尾を`…`にして`max`以内に収める。
-fn truncate(text: &str, max: usize) -> String {
+pub fn truncate(text: &str, max: usize) -> String {
     if display_width(text) <= max {
         return text.to_string();
     }
@@ -419,7 +419,7 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// 表示幅が`width`になるよう右を空白で埋める。
-fn pad(text: &str, width: usize) -> String {
+pub fn pad(text: &str, width: usize) -> String {
     let fill = width.saturating_sub(display_width(text));
     format!("{text}{}", " ".repeat(fill))
 }

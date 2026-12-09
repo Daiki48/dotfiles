@@ -2,9 +2,9 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
-use super::model::{Job, JobsResponse, Run, RunsResponse, Target, mark_tags, parse_http};
+use super::model::{Job, JobsResponse, Run, RunsResponse, Target, mark_tags};
+use crate::harness::github::{Fetched, api_json, first_line, run};
 
 /// branchを絞ったときに1回で取得するrunの件数。
 const RUN_LIMIT: usize = 5;
@@ -18,17 +18,6 @@ pub fn page_size(branch: Option<&str>) -> usize {
     } else {
         RUN_LIMIT_ALL
     }
-}
-
-/// ETag付きの取得結果。
-#[derive(Debug)]
-pub enum Fetched<T> {
-    /// 304。前回の値をそのまま使う。
-    NotModified,
-    Body {
-        etag: Option<String>,
-        value: T,
-    },
 }
 
 /// メインスレッドへ返す結果。
@@ -59,23 +48,6 @@ pub enum Response {
     Rate(Option<(u64, u64)>),
 }
 
-fn run(cwd: &Path, program: &str, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("{program}を実行できません: {err}"))
-}
-
-fn first_line(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    text.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("不明なエラー")
-        .to_string()
-}
-
 /// 今のbranch名。detached HEADでは`HEAD`になる。
 pub fn current_branch(cwd: &Path) -> Result<String, String> {
     let output = run(cwd, "git", &["rev-parse", "--abbrev-ref", "HEAD"])?;
@@ -83,35 +55,6 @@ pub fn current_branch(cwd: &Path) -> Result<String, String> {
         return Err("gitリポジトリではありません".to_string());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// `gh api -i`をETag付きで呼ぶ。304なら`NotModified`を返す。
-fn api_json<T, F>(
-    cwd: &Path,
-    path: &str,
-    etag: Option<&str>,
-    parse: F,
-) -> Result<Fetched<T>, String>
-where
-    F: FnOnce(&str) -> Result<T, String>,
-{
-    let header = etag.map(|e| format!("If-None-Match: {e}"));
-    let mut args = vec!["api", "-i"];
-    if let Some(header) = header.as_deref() {
-        args.extend(["-H", header]);
-    }
-    args.push(path);
-    let output = run(cwd, "gh", &args)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match parse_http(&stdout) {
-        Some((304, _, _)) => Ok(Fetched::NotModified),
-        Some((200..=299, etag, body)) => Ok(Fetched::Body {
-            etag,
-            value: parse(body)?,
-        }),
-        Some((status, _, _)) => Err(format!("HTTP {status}: {}", first_line(&output.stderr))),
-        None => Err(first_line(&output.stderr)),
-    }
 }
 
 /// branchの文字をURLのquery用に符号化する。
