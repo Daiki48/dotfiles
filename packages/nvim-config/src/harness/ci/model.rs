@@ -130,6 +130,20 @@ impl Run {
     pub fn state(&self) -> State {
         State::from_api(&self.status, self.conclusion.as_deref())
     }
+
+    /// 取得済みのjobも踏まえた状態。一覧とjobは別々に取得するため、一覧では保留のままでも
+    /// jobが既に動いていることがある。その場合はjobに合わせて実行中とする。
+    pub fn state_with_jobs(&self, jobs: Option<&Fetch<Vec<Job>>>) -> State {
+        let state = self.state();
+        match jobs {
+            Some(Fetch::Loaded(jobs))
+                if state == State::Queued && jobs.iter().any(|j| j.state() == State::Running) =>
+            {
+                State::Running
+            }
+            _ => state,
+        }
+    }
 }
 
 impl Job {
@@ -449,7 +463,10 @@ pub fn render(view: &View) -> Vec<(String, CiLine)> {
         push(&mut lines, "  runはありません".to_string(), EMPTY);
     }
 
-    let rows: Vec<[String; COLUMNS.len()]> = runs.iter().map(|r| run_cells(r, view.now)).collect();
+    let rows: Vec<[String; COLUMNS.len()]> = runs
+        .iter()
+        .map(|r| run_cells(r, view.jobs.get(&r.id), view.now))
+        .collect();
     if rows.is_empty() {
         return lines;
     }
@@ -513,8 +530,8 @@ const COLUMNS: [&str; 6] = ["Status", "Workflow", "Event", "Branch", "Actor", "D
 /// 2行目に出すタイトルの最大表示幅。
 const TITLE_WIDTH: usize = 100;
 
-fn run_cells(run: &Run, now: i64) -> [String; COLUMNS.len()] {
-    let state = run.state();
+fn run_cells(run: &Run, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> [String; COLUMNS.len()] {
+    let state = run.state_with_jobs(jobs);
     let workflow = run.name.as_deref().unwrap_or("workflow");
     let time = elapsed(
         run.run_started_at.as_deref(),
@@ -942,6 +959,40 @@ mod tests {
         assert!(text[2].contains("● 実行中") && text[2].contains("1分00秒"));
         assert!(text[5].contains("⊘ キャンセル") && text[5].contains("30秒"));
         assert!(text[8].contains("◌ 保留") && text[8].contains("workflow_dispatch"));
+    }
+
+    #[test]
+    fn queued_run_follows_running_jobs() {
+        let queued = run(1, "queued", None, "main", "push");
+        let mut jobs = sample_jobs();
+        assert_eq!(queued.state_with_jobs(None), State::Queued);
+        assert_eq!(
+            queued.state_with_jobs(Some(&Fetch::Loaded(jobs.clone()))),
+            State::Queued
+        );
+        jobs[0].status = "in_progress".to_string();
+        jobs[0].conclusion = None;
+        let jobs = Fetch::Loaded(jobs);
+        assert_eq!(queued.state_with_jobs(Some(&jobs)), State::Running);
+        // 完了済みのrunは一覧の結論を優先する。
+        let done = run(2, "completed", Some("success"), "main", "push");
+        assert_eq!(done.state_with_jobs(Some(&jobs)), State::Success);
+
+        let runs = Fetch::Loaded(vec![queued]);
+        let all_jobs = HashMap::from([(1, jobs)]);
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let view = View {
+            branch: "main",
+            runs: Some(&runs),
+            jobs: &all_jobs,
+            logs: &empty_logs,
+            expanded: &expanded,
+            now: 0,
+            rate: None,
+            updated_at: None,
+        };
+        assert!(render(&view)[2].0.contains("● 実行中"));
     }
 
     #[test]
