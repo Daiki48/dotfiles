@@ -5,6 +5,8 @@ mod agents;
 mod ci;
 mod diff;
 mod git;
+mod github;
+mod prs;
 mod sessions;
 
 use std::cell::RefCell;
@@ -17,6 +19,7 @@ use nvim_oxi::api::opts::{CreateCommandOpts, ExecOpts, OptionOpts, SetKeymapOpts
 use nvim_oxi::api::types::Mode;
 use nvim_oxi::api::{self, Buffer, Window};
 use nvim_oxi::{Array, Result};
+use prs::model::PrLine;
 
 const BUFFER_NAME: &str = "harness://agents";
 
@@ -25,6 +28,7 @@ const BUFFER_NAME: &str = "harness://agents";
 enum Action {
     Agent(LineAction),
     Ci(CiLine),
+    Pr(PrLine),
     Git(GitLine),
     /// Sessions欄の行。`buf`があれば移動し、なければ`resume`で再開する。
     Session {
@@ -65,6 +69,13 @@ const HOOKS: ci::Hooks = ci::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
     open_log: |job, lines, offset| report(open_log(job, lines, offset)),
+};
+
+const PR_HOOKS: prs::Hooks = prs::Hooks {
+    visible: harness_visible,
+    redraw: || report(render()),
+    open_detail: |number, lines| report(open_pr(number, lines)),
+    error: |err| api::err_writeln(&format!("Harness: {err}")),
 };
 
 const GIT_HOOKS: git::Hooks = git::Hooks {
@@ -153,9 +164,11 @@ fn open() -> Result<()> {
     exec("setlocal nonumber norelativenumber signcolumn=no cursorline nowrap")?;
     exec(CI_SYNTAX)?;
     ci::init(HOOKS)?;
+    prs::init(PR_HOOKS)?;
     git::init(GIT_HOOKS)?;
     sessions::init(SESSION_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
+    prs::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
     render()
@@ -164,6 +177,7 @@ fn open() -> Result<()> {
 /// `r`: Agents欄を描き直し、CIを取り直す。
 fn refresh_all() -> Result<()> {
     ci::refresh(cwd()?);
+    prs::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
     render()
@@ -260,6 +274,11 @@ fn render() -> Result<()> {
     for (text, line) in ci::lines() {
         lines.push(text);
         actions.push(Some(Action::Ci(line)));
+    }
+    separate(&mut lines, &mut actions);
+    for (text, line) in prs::lines() {
+        lines.push(text);
+        actions.push(Some(Action::Pr(line)));
     }
     separate(&mut lines, &mut actions);
     for (text, line) in git::lines() {
@@ -456,6 +475,9 @@ fn activate() -> Result<()> {
             }
             render()
         }
+        Some(Action::Pr(PrLine {
+            number: Some(number),
+        })) => show_pr(number),
         Some(Action::Git(GitLine {
             section: Some(section),
             ..
@@ -510,6 +532,9 @@ fn open_file(path: &std::path::Path) -> Result<()> {
 
 fn expand() -> Result<()> {
     match action_under_cursor()? {
+        Some(Action::Pr(PrLine {
+            number: Some(number),
+        })) => return show_pr(number),
         Some(Action::Ci(CiLine {
             node: Some(node), ..
         })) => ci::expand(node),
@@ -591,6 +616,19 @@ fn open_full_log() -> Result<()> {
             render()
         }
     }
+}
+
+/// PRの詳細を開く。未取得なら取得を始め、届いたら`open_pr`で開く。
+fn show_pr(number: u64) -> Result<()> {
+    match prs::open(number) {
+        Some(lines) => open_pr(number, lines),
+        None => render(),
+    }
+}
+
+/// PRの詳細をmarkdownとして新しいtabに開く。
+fn open_pr(number: u64, lines: Vec<String>) -> Result<()> {
+    diff::show_text(&format!("harness://pr/{number}"), lines, "markdown")
 }
 
 /// ログ全文を読み取り専用bufferで右側に開き、stepの先頭へ移動する。
