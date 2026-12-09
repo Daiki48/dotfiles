@@ -309,3 +309,10 @@ pub fn lines() -> Vec<(String, PrLine)> {
         })
     })
 }
+
+/// 取得済みの詳細を捨てる。コメントを投稿した後、次に開くときに取り直す。
+pub fn forget(number: u64) {
+    PRS.with_borrow_mut(|prs| {
+        prs.details.remove(&number);
+    });
+}

@@ -492,6 +492,7 @@ pub fn detail_view(detail: &Detail, now: i64) -> DetailView {
         format!("- URL: {}", sanitize(&detail.url)),
         "- diff: ファイルの行で <CR> で左右に比較、「## ファイル」の行で <CR> でPR全体のpatch"
             .to_string(),
+        "- コメント: c で書き、:w で投稿（投稿前に確認）".to_string(),
         String::new(),
         "## 本文".to_string(),
     ];

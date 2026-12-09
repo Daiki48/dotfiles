@@ -84,3 +84,40 @@ pub fn graphql<T: DeserializeOwned>(
     }
     serde_json::from_slice(&output.stdout).map_err(|err| format!("応答を解釈できません: {err}"))
 }
+
+/// PRまたはIssueにコメントを投稿し、投稿したコメントのURLを返す（PRもIssueと同じAPI）。
+/// 本文はJSONにしてstdinで渡し、コマンドラインやログに出さない。
+pub fn post_comment(cwd: &Path, number: u64, body: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments");
+    let mut child = Command::new("gh")
+        .args(["api", "-X", "POST", &path, "--input", "-"])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("ghを実行できません: {err}"))?;
+    let payload = serde_json::json!({ "body": body }).to_string();
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "ghへ本文を渡せません".to_string())?
+        .write_all(payload.as_bytes())
+        .map_err(|err| format!("ghへ本文を渡せません: {err}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("ghの終了を待てません: {err}"))?;
+    if !output.status.success() {
+        return Err(first_line(&output.stderr));
+    }
+    let created: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("応答を解釈できません: {err}"))?;
+    Ok(created
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string())
+}

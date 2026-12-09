@@ -279,3 +279,10 @@ pub fn lines() -> Vec<(String, IssueLine)> {
         })
     })
 }
+
+/// 取得済みの詳細を捨てる。コメントを投稿した後、次に開くときに取り直す。
+pub fn forget(number: u64) {
+    ISSUES.with_borrow_mut(|issues| {
+        issues.details.remove(&number);
+    });
+}
