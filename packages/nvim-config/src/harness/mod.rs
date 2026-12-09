@@ -5,6 +5,7 @@ mod agents;
 mod ci;
 mod comment;
 mod diff;
+mod discussions;
 mod git;
 mod github;
 mod issues;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 
 use agents::{AGENTS, LineAction, Session, SessionState};
 use ci::model::CiLine;
+use discussions::model::DiscussionLine;
 use git::model::GitLine;
 use issues::model::IssueLine;
 use notifications::model::{NotificationLine, Target};
@@ -39,6 +41,7 @@ enum Action {
     Pr(PrLine),
     Issue(IssueLine),
     Notification(NotificationLine),
+    Discussion(DiscussionLine),
     Git(GitLine),
     /// Sessions欄の行。`buf`があれば移動し、なければ`resume`で再開する。
     Session {
@@ -60,6 +63,7 @@ enum Panel {
     Agents,
     Prs,
     Issues,
+    Discussions,
     Notifications,
 }
 
@@ -150,6 +154,13 @@ const ISSUE_HOOKS: issues::Hooks = issues::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
     open_detail: |number, lines| report(open_issue(number, lines)),
+    error: |err| api::err_writeln(&format!("Harness: {err}")),
+};
+
+const DISCUSSION_HOOKS: discussions::Hooks = discussions::Hooks {
+    visible: harness_visible,
+    redraw: || report(render()),
+    open_detail: |number, lines| report(open_discussion(number, lines)),
     error: |err| api::err_writeln(&format!("Harness: {err}")),
 };
 
@@ -286,12 +297,14 @@ fn open() -> Result<()> {
     prs::init(PR_HOOKS)?;
     issues::init(ISSUE_HOOKS)?;
     comment::init(COMMENT_HOOKS)?;
+    discussions::init(DISCUSSION_HOOKS)?;
     notifications::init(NOTIFICATION_HOOKS)?;
     git::init(GIT_HOOKS)?;
     sessions::init(SESSION_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
     prs::refresh(cwd()?);
     issues::refresh(cwd()?);
+    discussions::refresh(cwd()?);
     notifications::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
@@ -303,6 +316,7 @@ fn refresh_all() -> Result<()> {
     ci::refresh(cwd()?);
     prs::refresh(cwd()?);
     issues::refresh(cwd()?);
+    discussions::refresh(cwd()?);
     notifications::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
@@ -465,6 +479,18 @@ fn render() -> Result<()> {
         issues::lines()
             .into_iter()
             .map(|(text, line)| (text, Some(Action::Issue(line))))
+            .collect(),
+        "",
+    );
+
+    separate(&mut lines, &mut actions);
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Discussions,
+        discussions::lines()
+            .into_iter()
+            .map(|(text, line)| (text, Some(Action::Discussion(line))))
             .collect(),
         "",
     );
@@ -672,6 +698,9 @@ fn activate() -> Result<()> {
         Some(Action::Issue(IssueLine {
             number: Some(number),
         })) => show_issue(number),
+        Some(Action::Discussion(DiscussionLine {
+            number: Some(number),
+        })) => show_discussion(number),
         Some(Action::Notification(line)) if line.thread.is_some() => open_notification(&line),
         Some(Action::Git(GitLine {
             section: Some(section),
@@ -760,6 +789,7 @@ fn collapse() -> Result<()> {
         Some(Action::Agent(_)) => close_panel(Panel::Agents),
         Some(Action::Pr(_)) => close_panel(Panel::Prs),
         Some(Action::Issue(_)) => close_panel(Panel::Issues),
+        Some(Action::Discussion(_)) => close_panel(Panel::Discussions),
         Some(Action::Notification(_)) => close_panel(Panel::Notifications),
         Some(Action::Ci(line)) => {
             if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
@@ -928,6 +958,18 @@ fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
     exec("setlocal nowrap")?;
     api::get_current_win().set_cursor(offset + 1, 0)?;
     exec("normal! zt")
+}
+
+/// Discussionの詳細を開く。取得済みならすぐ開き、未取得なら届いたときに開く。
+fn show_discussion(number: u64) -> Result<()> {
+    match discussions::open(number) {
+        Some(lines) => open_discussion(number, lines),
+        None => render(),
+    }
+}
+
+fn open_discussion(number: u64, lines: Vec<String>) -> Result<()> {
+    diff::show_text(&format!("harness://discussion/{number}"), lines, "markdown").map(|_| ())
 }
 
 /// 通知の対象の詳細を開く。ハーネスを開いたリポジトリのPR・Issueだけ開ける。
