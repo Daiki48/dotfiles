@@ -38,7 +38,25 @@ struct State {
     actions: Vec<Option<Action>>,
 }
 
-const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m main切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+const HELP: &str = "<CR>/l 開く・diff  h 閉じる  e ファイルを開く  o ログ全文  m CI対象切替  a 全ディレクトリ切替  n 新規セッション  r 更新  q 閉じる";
+
+/// CI一覧のStatus列と列見出しの色。syntaxはbuffer-localのため、ハーネスを開くたびに設定し直す。
+/// 他の欄にも同じ記号があるため、記号と状態名の組だけに色を付ける。
+const CI_SYNTAX: &str = "syntax clear\n\
+     syntax match HarnessCiSuccess /✓ 成功/\n\
+     syntax match HarnessCiFailure /✗ 失敗/\n\
+     syntax match HarnessCiCancelled /⊘ キャンセル/\n\
+     syntax match HarnessCiRunning /● 実行中/\n\
+     syntax match HarnessCiQueued /◌ 保留/\n\
+     syntax match HarnessCiColumns /^  Status  .*Duration$/\n\
+     syntax match HarnessCiSeparator /^  ╌\\+$/\n\
+     highlight default link HarnessCiSuccess DiagnosticOk\n\
+     highlight default link HarnessCiFailure DiagnosticError\n\
+     highlight default link HarnessCiCancelled Comment\n\
+     highlight default link HarnessCiRunning DiagnosticWarn\n\
+     highlight default link HarnessCiQueued DiagnosticHint\n\
+     highlight default link HarnessCiColumns Title\n\
+     highlight default link HarnessCiSeparator NonText";
 
 /// エージェントのterminalに付けるwinbar。描画のたびにRust側の`harness_winbar`を呼ぶ。
 const WINBAR: &str = "%{%v:lua.require'nvim_config'.harness_winbar()%}";
@@ -133,6 +151,7 @@ fn open() -> Result<()> {
     };
     api::set_current_buf(&buf)?;
     exec("setlocal nonumber norelativenumber signcolumn=no cursorline nowrap")?;
+    exec(CI_SYNTAX)?;
     ci::init(HOOKS)?;
     git::init(GIT_HOOKS)?;
     sessions::init(SESSION_HOOKS)?;
@@ -591,7 +610,7 @@ fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
 }
 
 fn toggle_target() -> Result<()> {
-    ci::toggle_target();
+    ci::cycle_target();
     render()
 }
 

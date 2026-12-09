@@ -28,6 +28,16 @@ pub struct Run {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub run_number: u64,
+    /// `push`や`pull_request`など、runを起動したevent。
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub actor: Option<Actor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Actor {
+    pub login: String,
 }
 
 /// `actions/runs/{id}/jobs`の応答。
@@ -120,6 +130,20 @@ impl Run {
     pub fn state(&self) -> State {
         State::from_api(&self.status, self.conclusion.as_deref())
     }
+
+    /// 取得済みのjobも踏まえた状態。一覧とjobは別々に取得するため、一覧では保留のままでも
+    /// jobが既に動いていることがある。その場合はjobに合わせて実行中とする。
+    pub fn state_with_jobs(&self, jobs: Option<&Fetch<Vec<Job>>>) -> State {
+        let state = self.state();
+        match jobs {
+            Some(Fetch::Loaded(jobs))
+                if state == State::Queued && jobs.iter().any(|j| j.state() == State::Running) =>
+            {
+                State::Running
+            }
+            _ => state,
+        }
+    }
 }
 
 impl Job {
@@ -132,6 +156,43 @@ impl Step {
     pub fn state(&self) -> State {
         State::from_api(&self.status, self.conclusion.as_deref())
     }
+}
+
+/// 一覧に出すrunの範囲。`m`で順に切り替える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// branchを問わず、リポジトリ全体の直近のrun。
+    #[default]
+    All,
+    /// 今のbranchのrun。
+    Current,
+    /// mainのrun。
+    Main,
+}
+
+impl Target {
+    pub fn next(self) -> Self {
+        match self {
+            Target::All => Target::Current,
+            Target::Current => Target::Main,
+            Target::Main => Target::All,
+        }
+    }
+
+    /// 見出しに出す対象と、`m`の切替先。`branch`は今のbranch名。
+    pub fn label(self, branch: &str) -> String {
+        match self {
+            Target::All => "全branch（m で今のbranchだけ）".to_string(),
+            Target::Current => format!("今のbranch {branch} だけ（m でmainだけ）"),
+            Target::Main => "mainだけ（m で全branch）".to_string(),
+        }
+    }
+}
+
+/// 前回の更新から`interval`秒以上経っていれば取り直す。実行中のrunが無くても
+/// 取り直すことで、表示後に始まったrunを拾う。
+pub fn poll_due(updated_at: Option<i64>, now: i64, interval: i64) -> bool {
+    updated_at.is_some_and(|t| now - t >= interval)
 }
 
 /// ツリーの開閉単位。
@@ -228,14 +289,54 @@ fn elapsed(started: Option<&str>, completed: Option<&str>, now: i64) -> Option<S
     Some(format_duration(end - start))
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+/// 端末上の表示幅。日本語などの全角文字を2、それ以外を1と数える。
+fn char_width(c: char) -> usize {
+    match c as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
     }
+}
+
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// 表示幅が`max`を超える場合、末尾を`…`にして`max`以内に収める。
+fn truncate(text: &str, max: usize) -> String {
+    if display_width(text) <= max {
+        return text.to_string();
+    }
+    let mut head = String::new();
+    let mut width = 0;
+    for c in text.chars() {
+        let w = char_width(c);
+        if width + w + 1 > max {
+            break;
+        }
+        head.push(c);
+        width += w;
+    }
+    head.push('…');
+    head
+}
+
+/// 表示幅が`width`になるよう右を空白で埋める。
+fn pad(text: &str, width: usize) -> String {
+    let fill = width.saturating_sub(display_width(text));
+    format!("{text}{}", " ".repeat(fill))
 }
 
 /// 端末の色付けなどのエスケープシーケンスを取り除く。
@@ -335,7 +436,7 @@ const EMPTY: CiLine = CiLine {
 /// CI欄の行と、行ごとのツリー位置を返す。
 pub fn render(view: &View) -> Vec<(String, CiLine)> {
     let mut lines = Vec::new();
-    let mut header = format!("CI  {}", view.branch);
+    let mut header = format!("CI  対象: {}", view.branch);
     if let Some((remaining, limit)) = view.rate {
         header.push_str(&format!("   API {remaining}/{limit}"));
     }
@@ -362,42 +463,98 @@ pub fn render(view: &View) -> Vec<(String, CiLine)> {
         push(&mut lines, "  runはありません".to_string(), EMPTY);
     }
 
-    for run in runs {
+    let rows: Vec<[String; COLUMNS.len()]> = runs
+        .iter()
+        .map(|r| run_cells(r, view.jobs.get(&r.id), view.now))
+        .collect();
+    if rows.is_empty() {
+        return lines;
+    }
+    let mut widths = COLUMNS.map(display_width);
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(display_width(cell));
+        }
+    }
+    // 最後の列は揃える必要がないため埋めない。
+    let join = |cells: [&str; COLUMNS.len()]| {
+        let last = COLUMNS.len() - 1;
+        let mut text = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                text.push_str("  ");
+            }
+            if i == last {
+                text.push_str(cell);
+            } else {
+                text.push_str(&pad(cell, widths[i]));
+            }
+        }
+        text
+    };
+    let table_width = widths.iter().sum::<usize>() + 2 * (COLUMNS.len() - 1);
+    let separator = format!("  {}", "╌".repeat(table_width));
+    push(&mut lines, format!("  {}", join(COLUMNS)), EMPTY);
+    for (i, (run, row)) in runs.iter().zip(&rows).enumerate() {
+        if i > 0 {
+            push(&mut lines, separator.clone(), EMPTY);
+        }
         let node = Node::Run(run.id);
         let open = view.expanded.contains(&node);
-        let state = run.state();
-        let workflow = run.name.as_deref().unwrap_or("workflow");
-        let branch = run.head_branch.as_deref().unwrap_or("-");
-        let mut text = format!(
-            "{} {} {workflow} #{} {branch}  {}  {}",
-            if open { "▾" } else { "▸" },
-            state.icon(),
-            run.run_number,
-            truncate(&run.display_title, 40),
-            state.label(),
-        );
-        if let Some(time) = elapsed(
-            run.run_started_at.as_deref(),
-            (!state.is_active())
-                .then_some(run.updated_at.as_deref())
-                .flatten(),
-            view.now,
-        ) {
-            text.push_str(&format!("  {time}"));
-        }
+        let line = CiLine {
+            node: Some(node),
+            ..EMPTY
+        };
+        let cells = row.each_ref().map(String::as_str);
         push(
             &mut lines,
-            text,
-            CiLine {
-                node: Some(node),
-                ..EMPTY
-            },
+            format!("{} {}", if open { "▾" } else { "▸" }, join(cells)),
+            line,
+        );
+        // タイトルは長いため2行目に置き、列の幅を広げないようにする。
+        push(
+            &mut lines,
+            format!("    {}", truncate(&run.display_title, TITLE_WIDTH)),
+            line,
         );
         if open {
             render_jobs(&mut lines, view, run.id);
         }
     }
     lines
+}
+
+/// runの1行目の列。GitHub Actionsの画面と同じ項目を、状態を先頭にして並べる。
+const COLUMNS: [&str; 6] = ["Status", "Workflow", "Event", "Branch", "Actor", "Duration"];
+
+/// 2行目に出すタイトルの最大表示幅。
+const TITLE_WIDTH: usize = 100;
+
+fn run_cells(run: &Run, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> [String; COLUMNS.len()] {
+    let state = run.state_with_jobs(jobs);
+    let workflow = run.name.as_deref().unwrap_or("workflow");
+    let time = elapsed(
+        run.run_started_at.as_deref(),
+        (!state.is_active())
+            .then_some(run.updated_at.as_deref())
+            .flatten(),
+        now,
+    );
+    [
+        format!("{} {}", state.icon(), state.label()),
+        truncate(&format!("{workflow} #{}", run.run_number), 24),
+        truncate(
+            if run.event.is_empty() {
+                "-"
+            } else {
+                &run.event
+            },
+            20,
+        ),
+        truncate(run.head_branch.as_deref().unwrap_or("-"), 32),
+        truncate(run.actor.as_ref().map_or("-", |a| a.login.as_str()), 16),
+        time.unwrap_or_else(|| "-".to_string()),
+    ]
 }
 
 fn render_jobs(lines: &mut Vec<(String, CiLine)>, view: &View, run: u64) {
@@ -688,6 +845,10 @@ mod tests {
             run_started_at: Some("2030-01-01T00:00:00Z".to_string()),
             updated_at: Some("2030-01-01T00:01:05Z".to_string()),
             run_number: 7,
+            event: "pull_request".to_string(),
+            actor: Some(Actor {
+                login: "octocat".to_string(),
+            }),
         }]);
         let jobs = HashMap::from([(1, Fetch::Loaded(sample_jobs()))]);
         let mut log = JobLog::default();
@@ -709,17 +870,137 @@ mod tests {
         let lines = render(&view);
         let text: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
 
-        assert_eq!(text[0], "CI  feat/x   API 4990/5000   12秒前に更新");
-        assert_eq!(text[1], "▾ ✗ CI #7 feat/x  demo change  失敗  1分05秒");
-        assert_eq!(text[2], "  ▾ ✗ build  失敗  1分00秒");
-        assert_eq!(text[3], "    ▸ ✓ Set up  20秒");
-        assert_eq!(text[4], "    ▾ ✗ Test  40秒");
-        assert_eq!(text[5], "        …（5行省略。o で全文）");
-        assert_eq!(text[6], "        line 5");
+        assert_eq!(text[0], "CI  対象: feat/x   API 4990/5000   12秒前に更新");
+        assert_eq!(
+            text[1],
+            "  Status  Workflow  Event         Branch  Actor    Duration"
+        );
+        assert_eq!(
+            text[2],
+            "▾ ✗ 失敗  CI #7     pull_request  feat/x  octocat  1分05秒"
+        );
+        assert_eq!(text[3], "    demo change");
+        assert_eq!(lines[1].1, EMPTY);
+        assert_eq!(lines[2].1.node, Some(Node::Run(1)));
+        assert_eq!(lines[3].1.node, Some(Node::Run(1)));
+        assert_eq!(text[4], "  ▾ ✗ build  失敗  1分00秒");
+        assert_eq!(text[5], "    ▸ ✓ Set up  20秒");
+        assert_eq!(text[6], "    ▾ ✗ Test  40秒");
+        assert_eq!(text[7], "        …（5行省略。o で全文）");
+        assert_eq!(text[8], "        line 5");
         assert_eq!(*text.last().unwrap(), "        line 44");
-        assert_eq!(lines[4].1.parent, Some(Node::Job(10)));
-        assert_eq!(lines[6].1.node, None);
-        assert_eq!(lines[6].1.step, Some(2));
+        assert_eq!(lines[6].1.parent, Some(Node::Job(10)));
+        assert_eq!(lines[8].1.node, None);
+        assert_eq!(lines[8].1.step, Some(2));
+    }
+
+    fn run(id: u64, status: &str, conclusion: Option<&str>, branch: &str, event: &str) -> Run {
+        Run {
+            id,
+            name: Some("CI".to_string()),
+            display_title: format!("change {id}"),
+            head_branch: Some(branch.to_string()),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            run_started_at: Some("2030-01-01T00:00:00Z".to_string()),
+            updated_at: Some("2030-01-01T00:00:30Z".to_string()),
+            run_number: id,
+            event: event.to_string(),
+            actor: Some(Actor {
+                login: "octocat".to_string(),
+            }),
+        }
+    }
+
+    #[test]
+    fn render_aligns_run_columns_by_display_width() {
+        let runs = Fetch::Loaded(vec![
+            run(
+                12,
+                "in_progress",
+                None,
+                "feat/long-branch-name",
+                "pull_request",
+            ),
+            run(11, "completed", Some("cancelled"), "main", "push"),
+            run(10, "queued", None, "main", "workflow_dispatch"),
+        ]);
+        let empty_jobs = HashMap::new();
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let view = View {
+            branch: "全branch",
+            runs: Some(&runs),
+            jobs: &empty_jobs,
+            logs: &empty_logs,
+            expanded: &expanded,
+            now: parse_timestamp("2030-01-01T00:01:00Z").unwrap(),
+            rate: None,
+            updated_at: None,
+        };
+        let lines = render(&view);
+        let text: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+
+        // 見出し、run3件（各2行）、run間の区切り2本。
+        assert_eq!(text.len(), 1 + 1 + 3 * 2 + 2, "{text:?}");
+        assert!(text[4].starts_with("  ╌") && text[7].starts_with("  ╌"));
+        assert_eq!(lines[4].1, EMPTY);
+        assert_eq!(text[3], "    change 12");
+        // 全角の状態名でも、後ろの列（Workflow）の開始位置がそろう。
+        let workflow_col: Vec<usize> = [1, 2, 5, 8]
+            .iter()
+            .map(|&i| {
+                let line = text[i];
+                let at = line.find("Workflow").or_else(|| line.find("CI #")).unwrap();
+                display_width(&line[..at])
+            })
+            .collect();
+        assert!(workflow_col.windows(2).all(|w| w[0] == w[1]), "{text:?}");
+        assert!(text[2].contains("● 実行中") && text[2].contains("1分00秒"));
+        assert!(text[5].contains("⊘ キャンセル") && text[5].contains("30秒"));
+        assert!(text[8].contains("◌ 保留") && text[8].contains("workflow_dispatch"));
+    }
+
+    #[test]
+    fn queued_run_follows_running_jobs() {
+        let queued = run(1, "queued", None, "main", "push");
+        let mut jobs = sample_jobs();
+        assert_eq!(queued.state_with_jobs(None), State::Queued);
+        assert_eq!(
+            queued.state_with_jobs(Some(&Fetch::Loaded(jobs.clone()))),
+            State::Queued
+        );
+        jobs[0].status = "in_progress".to_string();
+        jobs[0].conclusion = None;
+        let jobs = Fetch::Loaded(jobs);
+        assert_eq!(queued.state_with_jobs(Some(&jobs)), State::Running);
+        // 完了済みのrunは一覧の結論を優先する。
+        let done = run(2, "completed", Some("success"), "main", "push");
+        assert_eq!(done.state_with_jobs(Some(&jobs)), State::Success);
+
+        let runs = Fetch::Loaded(vec![queued]);
+        let all_jobs = HashMap::from([(1, jobs)]);
+        let empty_logs = HashMap::new();
+        let expanded = HashSet::new();
+        let view = View {
+            branch: "main",
+            runs: Some(&runs),
+            jobs: &all_jobs,
+            logs: &empty_logs,
+            expanded: &expanded,
+            now: 0,
+            rate: None,
+            updated_at: None,
+        };
+        assert!(render(&view)[2].0.contains("● 実行中"));
+    }
+
+    #[test]
+    fn truncate_and_pad_use_display_width() {
+        assert_eq!(display_width("成功"), 4);
+        assert_eq!(truncate("日本語のタイトル", 7), "日本語…");
+        assert_eq!(truncate("short", 7), "short");
+        assert_eq!(pad("失敗", 6), "失敗  ");
     }
 
     #[test]
@@ -740,6 +1021,27 @@ mod tests {
         };
         let lines = render(&view);
         assert_eq!(lines[1].0, "  取得できません: gh not found");
+    }
+
+    #[test]
+    fn target_cycles_through_all_current_and_main() {
+        assert_eq!(Target::default(), Target::All);
+        assert_eq!(Target::All.next(), Target::Current);
+        assert_eq!(Target::Current.next(), Target::Main);
+        assert_eq!(Target::Main.next(), Target::All);
+        assert_eq!(
+            Target::Current.label("main"),
+            "今のbranch main だけ（m でmainだけ）"
+        );
+        assert_ne!(Target::Current.label("main"), Target::Main.label("main"));
+        assert!(Target::All.label("feat/x").starts_with("全branch"));
+    }
+
+    #[test]
+    fn poll_due_does_not_depend_on_active_runs() {
+        assert!(!poll_due(None, 100, 30));
+        assert!(!poll_due(Some(80), 100, 30));
+        assert!(poll_due(Some(70), 100, 30));
     }
 
     #[test]

@@ -3,10 +3,12 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::model::{Job, JobsResponse, Run, RunsResponse, parse_http};
+use super::model::{Job, JobsResponse, Run, RunsResponse, Target, parse_http};
 
-/// 一覧に表示するrunの件数。
+/// branchを絞ったときに表示するrunの件数。
 const RUN_LIMIT: usize = 5;
+/// 全branchのときに表示するrunの件数。複数のbranchが混ざるため多めにする。
+const RUN_LIMIT_ALL: usize = 10;
 
 /// ETag付きの取得結果。
 #[derive(Debug)]
@@ -23,7 +25,10 @@ pub enum Fetched<T> {
 #[derive(Debug)]
 pub enum Response {
     Runs {
-        branch: Result<String, String>,
+        /// 取得を始めたときの対象。
+        target: Target,
+        /// 絞り込んだbranch。全branchなら`None`。
+        branch: Result<Option<String>, String>,
         result: Result<Fetched<Vec<Run>>, String>,
     },
     Jobs {
@@ -105,11 +110,23 @@ fn encode_query(value: &str) -> String {
         .collect()
 }
 
-pub fn runs(cwd: &Path, branch: &str, etag: Option<&str>) -> Result<Fetched<Vec<Run>>, String> {
-    let path = format!(
-        "repos/{{owner}}/{{repo}}/actions/runs?branch={}&per_page={RUN_LIMIT}",
-        encode_query(branch)
-    );
+/// runの一覧を取るAPIのpath。`branch`が`None`ならbranchを絞らない。
+fn runs_path(branch: Option<&str>) -> String {
+    match branch {
+        Some(branch) => format!(
+            "repos/{{owner}}/{{repo}}/actions/runs?branch={}&per_page={RUN_LIMIT}",
+            encode_query(branch)
+        ),
+        None => format!("repos/{{owner}}/{{repo}}/actions/runs?per_page={RUN_LIMIT_ALL}"),
+    }
+}
+
+pub fn runs(
+    cwd: &Path,
+    branch: Option<&str>,
+    etag: Option<&str>,
+) -> Result<Fetched<Vec<Run>>, String> {
+    let path = runs_path(branch);
     api_json(cwd, &path, etag, |body| {
         serde_json::from_str::<RunsResponse>(body)
             .map(|r| r.workflow_runs)
@@ -154,18 +171,14 @@ pub fn rate(cwd: &Path) -> Option<(u64, u64)> {
     Some((remaining.parse().ok()?, limit.parse().ok()?))
 }
 
-/// 対象branchの指定。
-#[derive(Debug, Clone)]
-pub enum Target {
-    Current,
-    Main,
-}
-
-pub fn resolve_branch(cwd: &Path, target: &Target) -> Result<String, String> {
-    match target {
-        Target::Current => current_branch(cwd),
-        Target::Main => current_branch(cwd).map(|_| "main".to_string()),
-    }
+/// 絞り込むbranch。全branchなら`None`。gitリポジトリでなければ対象によらず失敗する。
+pub fn resolve_branch(cwd: &Path, target: Target) -> Result<Option<String>, String> {
+    let current = current_branch(cwd)?;
+    Ok(match target {
+        Target::All => None,
+        Target::Current => Some(current),
+        Target::Main => Some("main".to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -176,5 +189,17 @@ mod tests {
     fn encode_query_keeps_branch_slashes_and_escapes_specials() {
         assert_eq!(encode_query("feat/x-1_a.b"), "feat/x-1_a.b");
         assert_eq!(encode_query("a&b#c"), "a%26b%23c");
+    }
+
+    #[test]
+    fn runs_path_filters_by_branch_only_when_given() {
+        assert_eq!(
+            runs_path(Some("feat/a&b")),
+            "repos/{owner}/{repo}/actions/runs?branch=feat/a%26b&per_page=5"
+        );
+        assert_eq!(
+            runs_path(None),
+            "repos/{owner}/{repo}/actions/runs?per_page=10"
+        );
     }
 }
