@@ -3,6 +3,7 @@
 
 mod agents;
 mod ci;
+mod comment;
 mod diff;
 mod git;
 mod github;
@@ -148,6 +149,21 @@ const ISSUE_HOOKS: issues::Hooks = issues::Hooks {
     error: |err| api::err_writeln(&format!("Harness: {err}")),
 };
 
+const COMMENT_HOOKS: comment::Hooks = comment::Hooks {
+    posted: |kind, number| {
+        report(match kind {
+            comment::Kind::Pr => {
+                prs::forget(number);
+                show_pr(number)
+            }
+            comment::Kind::Issue => {
+                issues::forget(number);
+                show_issue(number)
+            }
+        })
+    },
+};
+
 const GIT_HOOKS: git::Hooks = git::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
@@ -184,6 +200,29 @@ pub fn setup() -> Result<()> {
          autocmd TermOpen,BufWinEnter * lua require('nvim_config').harness_winbar_attach()\n\
          augroup END",
     )
+}
+
+/// コメントを書くbufferの`:w`から呼ばれる。
+pub fn post_comment(buf: i64) {
+    if let Ok(buf) = i32::try_from(buf) {
+        report(comment::post(buf));
+    }
+}
+
+/// 詳細tabの`c`で、そのPR・Issueへのコメントを書くbufferを開く。
+fn map_comment(buf: &mut Buffer, kind: comment::Kind, number: u64) -> Result<()> {
+    let opts = SetKeymapOpts::builder()
+        .noremap(true)
+        .silent(true)
+        .nowait(true)
+        .callback(move |()| {
+            if let Ok(dir) = cwd() {
+                report(comment::open(kind, number, dir));
+            }
+        })
+        .build();
+    buf.set_keymap(Mode::Normal, "c", "", &opts)?;
+    Ok(())
 }
 
 /// autocmdから呼ばれる再描画。ハーネスが未作成なら何もしない。
@@ -236,6 +275,7 @@ fn open() -> Result<()> {
     ci::init(HOOKS)?;
     prs::init(PR_HOOKS)?;
     issues::init(ISSUE_HOOKS)?;
+    comment::init(COMMENT_HOOKS)?;
     git::init(GIT_HOOKS)?;
     sessions::init(SESSION_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
@@ -798,7 +838,7 @@ fn open_pr(view: prs::model::DetailView) -> Result<()> {
         })
         .build();
     buf.set_keymap(Mode::Normal, "<CR>", "", &opts)?;
-    Ok(())
+    map_comment(&mut buf, comment::Kind::Pr, number)
 }
 
 /// Issueの詳細を開く。未取得なら取得を始め、届いたら`open_issue`で開く。
@@ -811,7 +851,8 @@ fn show_issue(number: u64) -> Result<()> {
 
 /// Issueの詳細をmarkdownとして新しいtabに開く。
 fn open_issue(number: u64, lines: Vec<String>) -> Result<()> {
-    diff::show_text(&format!("harness://issue/{number}"), lines, "markdown").map(|_| ())
+    let mut buf = diff::show_text(&format!("harness://issue/{number}"), lines, "markdown")?;
+    map_comment(&mut buf, comment::Kind::Issue, number)
 }
 
 /// 取得したPRのdiffを新しいtabに開く。

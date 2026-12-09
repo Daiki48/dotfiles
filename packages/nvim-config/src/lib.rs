@@ -30,6 +30,13 @@ fn nvim_config() -> Result<Dictionary> {
             })),
         ),
         (
+            "harness_post_comment",
+            Object::from(Function::<i64, ()>::from_fn(|buf: i64| {
+                harness::post_comment(buf);
+                Ok::<_, nvim_oxi::Error>(())
+            })),
+        ),
+        (
             "harness_winbar_attach",
             Object::from(Function::<(), ()>::from_fn(|()| {
                 harness::winbar_attach();

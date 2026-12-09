@@ -275,6 +275,7 @@ pub fn render_detail(detail: &Detail, now: i64) -> Vec<String> {
         ),
         format!("- ラベル: {labels}  担当: {assignees}  マイルストーン: {milestone}"),
         format!("- URL: {}", sanitize(&detail.url)),
+        "- コメント: c で書き、:w で投稿（投稿前に確認）".to_string(),
         String::new(),
         "## 本文".to_string(),
     ];
