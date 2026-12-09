@@ -6,6 +6,7 @@ mod ci;
 mod diff;
 mod git;
 mod github;
+mod issues;
 mod prs;
 mod sessions;
 
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use agents::{AGENTS, LineAction, Session, SessionState};
 use ci::model::CiLine;
 use git::model::GitLine;
+use issues::model::IssueLine;
 use nvim_oxi::api::opts::{CreateCommandOpts, ExecOpts, OptionOpts, SetKeymapOpts};
 use nvim_oxi::api::types::Mode;
 use nvim_oxi::api::{self, Buffer, Window};
@@ -32,6 +34,7 @@ enum Action {
     Agent(LineAction),
     Ci(CiLine),
     Pr(PrLine),
+    Issue(IssueLine),
     Git(GitLine),
     /// Sessions欄の行。`buf`があれば移動し、なければ`resume`で再開する。
     Session {
@@ -52,6 +55,7 @@ enum Panel {
     Git,
     Agents,
     Prs,
+    Issues,
 }
 
 thread_local! {
@@ -134,6 +138,13 @@ const PR_HOOKS: prs::Hooks = prs::Hooks {
     redraw: || report(render()),
     open_detail: |view| report(open_pr(view)),
     open_diff: |number, diff| report(open_pr_diff(number, diff)),
+    error: |err| api::err_writeln(&format!("Harness: {err}")),
+};
+
+const ISSUE_HOOKS: issues::Hooks = issues::Hooks {
+    visible: harness_visible,
+    redraw: || report(render()),
+    open_detail: |number, lines| report(open_issue(number, lines)),
     error: |err| api::err_writeln(&format!("Harness: {err}")),
 };
 
@@ -224,10 +235,12 @@ fn open() -> Result<()> {
     exec(CI_SYNTAX)?;
     ci::init(HOOKS)?;
     prs::init(PR_HOOKS)?;
+    issues::init(ISSUE_HOOKS)?;
     git::init(GIT_HOOKS)?;
     sessions::init(SESSION_HOOKS)?;
     ci::refresh_if_stale(cwd()?, 10);
     prs::refresh(cwd()?);
+    issues::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
     render()
@@ -237,6 +250,7 @@ fn open() -> Result<()> {
 fn refresh_all() -> Result<()> {
     ci::refresh(cwd()?);
     prs::refresh(cwd()?);
+    issues::refresh(cwd()?);
     git::refresh(cwd()?);
     sessions::refresh(cwd()?);
     render()
@@ -385,6 +399,18 @@ fn render() -> Result<()> {
         prs::lines()
             .into_iter()
             .map(|(text, line)| (text, Some(Action::Pr(line))))
+            .collect(),
+        "",
+    );
+
+    separate(&mut lines, &mut actions);
+    push_panel(
+        &mut lines,
+        &mut actions,
+        Panel::Issues,
+        issues::lines()
+            .into_iter()
+            .map(|(text, line)| (text, Some(Action::Issue(line))))
             .collect(),
         "",
     );
@@ -577,6 +603,9 @@ fn activate() -> Result<()> {
         Some(Action::Pr(PrLine {
             number: Some(number),
         })) => show_pr(number),
+        Some(Action::Issue(IssueLine {
+            number: Some(number),
+        })) => show_issue(number),
         Some(Action::Git(GitLine {
             section: Some(section),
             ..
@@ -635,6 +664,9 @@ fn expand() -> Result<()> {
         Some(Action::Pr(PrLine {
             number: Some(number),
         })) => return show_pr(number),
+        Some(Action::Issue(IssueLine {
+            number: Some(number),
+        })) => return show_issue(number),
         Some(Action::Ci(CiLine {
             node: Some(node), ..
         })) => ci::expand(node),
@@ -660,6 +692,7 @@ fn collapse() -> Result<()> {
         Some(Action::Session { .. }) => close_panel(Panel::Sessions),
         Some(Action::Agent(_)) => close_panel(Panel::Agents),
         Some(Action::Pr(_)) => close_panel(Panel::Prs),
+        Some(Action::Issue(_)) => close_panel(Panel::Issues),
         Some(Action::Ci(line)) => {
             if let Some(node) = line.node.filter(|n| ci::is_expanded(*n)) {
                 ci::collapse(node);
@@ -766,6 +799,19 @@ fn open_pr(view: prs::model::DetailView) -> Result<()> {
         .build();
     buf.set_keymap(Mode::Normal, "<CR>", "", &opts)?;
     Ok(())
+}
+
+/// Issueの詳細を開く。未取得なら取得を始め、届いたら`open_issue`で開く。
+fn show_issue(number: u64) -> Result<()> {
+    match issues::open(number) {
+        Some(lines) => open_issue(number, lines),
+        None => render(),
+    }
+}
+
+/// Issueの詳細をmarkdownとして新しいtabに開く。
+fn open_issue(number: u64, lines: Vec<String>) -> Result<()> {
+    diff::show_text(&format!("harness://issue/{number}"), lines, "markdown").map(|_| ())
 }
 
 /// 取得したPRのdiffを新しいtabに開く。

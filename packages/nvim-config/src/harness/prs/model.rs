@@ -243,12 +243,12 @@ fn text_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn login(user: Option<&User>) -> String {
+pub fn login(user: Option<&User>) -> String {
     user.map_or_else(|| "ghost".to_string(), |u| sanitize(&u.login))
 }
 
 /// `3時間前`のような経過時間。時刻が読めなければ`-`。
-fn ago(time: &str, now: i64) -> String {
+pub fn ago(time: &str, now: i64) -> String {
     parse_timestamp(time).map_or_else(
         || "-".to_string(),
         |t| format!("{}前", format_duration(now - t)),
@@ -398,7 +398,7 @@ fn review_state_label(state: &str) -> &'static str {
 }
 
 /// 一部だけ取得したconnectionの注記。
-fn partial<T>(conn: &Connection<T>) -> String {
+pub fn partial<T>(conn: &Connection<T>) -> String {
     if conn.total_count > conn.nodes.len() {
         format!(
             "（全{}件のうち先頭{}件）",
@@ -411,7 +411,7 @@ fn partial<T>(conn: &Connection<T>) -> String {
 }
 
 /// 本文を引用として足す。空なら何も足さない。
-fn push_body(lines: &mut Vec<String>, body: &str) {
+pub fn push_body(lines: &mut Vec<String>, body: &str) {
     let body = text_lines(body);
     if body.iter().all(|l| l.trim().is_empty()) {
         return;
