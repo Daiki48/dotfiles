@@ -64,3 +64,96 @@ pub fn run_command(mut command: Command, error_message: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Install a file by writing a temporary copy next to `destination` and renaming it over.
+///
+/// A process that has the old file loaded (e.g. a running Neovim with `nvim_config.so`)
+/// keeps reading the old inode, so it is not corrupted. The rename is atomic on the same
+/// filesystem, so the destination is never left half written.
+pub fn install_file(source: &std::path::Path, destination: &std::path::Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .with_context(|| format!("No parent directory: {}", destination.display()))?;
+    let name = destination
+        .file_name()
+        .with_context(|| format!("No file name: {}", destination.display()))?;
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(".tmp-{}", std::process::id()));
+    let temporary = parent.join(temporary_name);
+
+    let result = (|| -> Result<()> {
+        fs::copy(source, &temporary).with_context(|| {
+            format!(
+                "Failed to copy {} to {}",
+                source.display(),
+                temporary.display()
+            )
+        })?;
+        fs::File::open(&temporary)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("Failed to sync {}", temporary.display()))?;
+        fs::rename(&temporary, destination).with_context(|| {
+            format!(
+                "Failed to replace {} with {}",
+                destination.display(),
+                temporary.display()
+            )
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = env::temp_dir().join(format!("dotfiles-utils-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn install_file_replaces_destination_without_touching_open_handles() {
+        let dir = scratch_dir("install");
+        let source = dir.join("new.so");
+        let destination = dir.join("lib.so");
+        fs::write(&source, b"new library").unwrap();
+        fs::write(&destination, b"old library").unwrap();
+        // A running process that already opened the old file.
+        let mut loaded = fs::File::open(&destination).unwrap();
+
+        install_file(&source, &destination).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"new library");
+        let mut old = Vec::new();
+        loaded.read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"old library");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_file_keeps_destination_when_source_is_missing() {
+        let dir = scratch_dir("missing");
+        let destination = dir.join("lib.so");
+        fs::write(&destination, b"old library").unwrap();
+
+        assert!(install_file(&dir.join("absent.so"), &destination).is_err());
+
+        assert_eq!(fs::read(&destination).unwrap(), b"old library");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

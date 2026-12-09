@@ -178,9 +178,11 @@ fn run() -> anyhow::Result<()> {
 
             let dest_path = dest_dir.join(format!("{lib_name}.{extension}"));
 
-            std::fs::copy(&source_path, &dest_path)?;
+            // 動いているNeovimが読み込んだライブラリを壊さないよう、上書きせずrenameで入れ替える。
+            utils::install_file(&source_path, &dest_path)?;
 
-            println!("✅ Library copied successfully to {}", dest_path.display());
+            println!("✅ Library installed to {}", dest_path.display());
+            println!("   Restart running Neovim instances to load the new library.");
         }
         Commands::Zsh => {
             println!("🚀 Starting Zsh setup for {:?} ...", cli.distro);
