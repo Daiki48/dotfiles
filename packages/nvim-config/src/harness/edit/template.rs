@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use super::super::comment::Kind;
-use super::model::{FENCE, Frontmatter, Key, list, normalize_body, render_frontmatter};
+use super::model::{
+    FENCE, Frontmatter, Key, flag_value, join, list, normalize_body, render_frontmatter,
+};
 
 /// 新規作成の内容。`base`・`draft`はPRだけで使う。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,8 +44,8 @@ pub fn render(kind: Kind, new: &New) -> Vec<String> {
                 Key::Title => new.title.clone(),
                 Key::Base => new.base.clone(),
                 Key::Draft => new.draft.to_string(),
-                Key::Labels => new.labels.join(", "),
-                Key::Assignees => new.assignees.join(", "),
+                Key::Labels => join(&new.labels),
+                Key::Assignees => join(&new.assignees),
                 Key::Milestone => new.milestone.clone().unwrap_or_default(),
                 Key::State | Key::Category | Key::Event => String::new(),
             };
@@ -134,8 +136,16 @@ impl New {
                 args.push("--draft".to_string());
             }
         }
-        args.extend(self.labels.iter().map(|l| format!("--label={l}")));
-        args.extend(self.assignees.iter().map(|a| format!("--assignee={a}")));
+        args.extend(
+            self.labels
+                .iter()
+                .map(|l| format!("--label={}", flag_value(l))),
+        );
+        args.extend(
+            self.assignees
+                .iter()
+                .map(|a| format!("--assignee={}", flag_value(a))),
+        );
         if let Some(milestone) = &self.milestone {
             args.push(format!("--milestone={milestone}"));
         }
@@ -397,7 +407,7 @@ mod tests {
             title: "Add, thing".to_string(),
             base: "main".to_string(),
             draft: true,
-            labels: vec!["a".to_string(), "b c".to_string()],
+            labels: vec!["a".to_string(), "b, c".to_string()],
             assignees: vec!["alice".to_string()],
             milestone: Some("v1".to_string()),
             body: "x\ny".to_string(),
@@ -414,7 +424,7 @@ mod tests {
                 "--base=main",
                 "--draft",
                 "--label=a",
-                "--label=b c",
+                "--label=\"b, c\"",
                 "--assignee=alice",
                 "--milestone=v1",
             ]
@@ -425,7 +435,7 @@ mod tests {
                 "タイトル: Add, thing",
                 "branch: feat/x → main",
                 "draftとして作成",
-                "ラベル: a, b c",
+                "ラベル: a, b, c",
                 "担当: alice",
                 "マイルストーン: v1",
                 "本文: 2行",

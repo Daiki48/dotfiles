@@ -195,8 +195,8 @@ pub fn value(fields: &Fields, key: Key) -> String {
     match key {
         Key::Title => fields.title.clone(),
         Key::State => fields.state.clone(),
-        Key::Labels => fields.labels.join(", "),
-        Key::Assignees => fields.assignees.join(", "),
+        Key::Labels => join(&fields.labels),
+        Key::Assignees => join(&fields.assignees),
         Key::Milestone => fields.milestone.clone().unwrap_or_default(),
         Key::Base | Key::Draft | Key::Category | Key::Event => String::new(),
     }
@@ -294,14 +294,51 @@ impl Frontmatter {
 }
 
 /// `a, b`を重複なく並べる。空か`-`なら空。
+/// `"a, b"`のように`"`で囲んだ部分はカンマで区切らない（名前にカンマを含むラベル用）。
+/// 囲んだ中の`""`は`"`1文字。`gh`の引数と同じCSVの書き方。
 pub fn list(value: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                current.push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
     let mut items: Vec<String> = Vec::new();
-    for item in value.split(',').map(str::trim) {
+    for item in parts.iter().map(|p| p.trim()) {
         if !item.is_empty() && item != "-" && !items.iter().any(|i| i == item) {
             items.push(item.to_string());
         }
     }
     items
+}
+
+/// `list`で読み戻せるように並べる。カンマか`"`を含む名前は`"`で囲む。
+pub fn join(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| flag_value(item))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `gh`の`--add-label`などに渡す値。これらはCSVとして区切られるため、カンマか`"`を含む名前は
+/// CSVの引用符で囲む。
+pub fn flag_value(item: &str) -> String {
+    if item.contains([',', '"']) {
+        format!("\"{}\"", item.replace('"', "\"\""))
+    } else {
+        item.to_string()
+    }
 }
 
 /// 反映する変更。`None`・空は変えない。
@@ -419,7 +456,11 @@ impl Plan {
             ("--remove-assignee", &self.remove_assignees),
         ];
         for (flag, items) in flags {
-            args.extend(items.iter().map(|item| format!("{flag}={item}")));
+            args.extend(
+                items
+                    .iter()
+                    .map(|item| format!("{flag}={}", flag_value(item))),
+            );
         }
         match &self.milestone {
             Some(Some(milestone)) => args.push(format!("--milestone={milestone}")),
@@ -537,6 +578,20 @@ mod tests {
         let mut edited = base();
         edited.title = "New".to_string();
         edited.labels = list("nvim, enhancement, nvim");
+        assert_eq!(
+            list(r#"bug, "needs, triage", -, "x""#),
+            vec!["bug", "needs, triage", "x"]
+        );
+        let names = vec![
+            "a".to_string(),
+            "b, c".to_string(),
+            r#"say "hi""#.to_string(),
+        ];
+        assert_eq!(join(&names), r#"a, "b, c", "say ""hi""""#);
+        assert_eq!(list(&join(&names)), names);
+        assert_eq!(flag_value("bug"), "bug");
+        assert_eq!(flag_value("b, c"), r#""b, c""#);
+        assert_eq!(flag_value(r#"say "hi""#), r#""say ""hi""""#);
         edited.assignees = list("-");
         edited.milestone = None;
         edited.body = "changed".to_string();
