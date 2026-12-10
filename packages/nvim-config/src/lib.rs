@@ -40,6 +40,16 @@ fn module() -> Result<Value> {
             .into(),
         ),
         (
+            "finder_finish",
+            Function::new(|args: Vec<Value>| {
+                if let Some(Value::Int(index)) = args.first() {
+                    finder::finish(*index);
+                }
+                Ok::<_, nvim::Error>(())
+            })
+            .into(),
+        ),
+        (
             "harness_winbar_attach",
             Function::unit(harness::winbar_attach).into(),
         ),

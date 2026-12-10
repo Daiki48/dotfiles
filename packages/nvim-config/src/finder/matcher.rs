@@ -9,6 +9,22 @@ use unicode_segmentation::UnicodeSegmentation;
 /// 中断を確かめる間隔（候補の数）。
 const CHECK_EVERY: usize = 1024;
 
+/// 絞り込みの対象。
+pub trait Candidate {
+    /// 照合し、表示する文字列。
+    fn text(&self) -> &str;
+    /// スコアに足す値。同じ程度の一致なら、大きいものを先に並べる。
+    fn bonus(&self) -> u32 {
+        0
+    }
+}
+
+impl Candidate for String {
+    fn text(&self) -> &str {
+        self
+    }
+}
+
 /// 表示する1件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
@@ -26,11 +42,12 @@ pub struct Ranked {
     pub matched: usize,
 }
 
-/// `query`に一致する候補を、スコアの高い順（同点なら短い順、元の順）に最大`limit`件返す。
+/// `query`に一致する候補を、スコア（`bonus`を含む）の高い順（同点なら短い順、元の順）に
+/// 最大`limit`件返す。
 /// クエリはfzfと同じ書き方（空白区切りのAND、`^`・`$`・`!`・`'`）で、大文字を含むときだけ
 /// 大文字小文字を区別する。`cancelled`がtrueを返したら途中でやめて`None`を返す。
-pub fn rank(
-    items: &[String],
+pub fn rank<T: Candidate>(
+    items: &[T],
     query: &str,
     limit: usize,
     cancelled: impl Fn() -> bool,
@@ -56,13 +73,13 @@ pub fn rank(
         if index % CHECK_EVERY == 0 && cancelled() {
             return None;
         }
-        if let Some(score) = pattern.score(Utf32Str::new(item, &mut buf), &mut matcher) {
-            scored.push((score, index));
+        if let Some(score) = pattern.score(Utf32Str::new(item.text(), &mut buf), &mut matcher) {
+            scored.push((score.saturating_add(item.bonus()), index));
         }
     }
     let matched = scored.len();
 
-    let key = |&(score, index): &(u32, usize)| (Reverse(score), items[index].len(), index);
+    let key = |&(score, index): &(u32, usize)| (Reverse(score), items[index].text().len(), index);
     if scored.len() > limit {
         scored.select_nth_unstable_by_key(limit, key);
         scored.truncate(limit);
@@ -73,7 +90,7 @@ pub fn rank(
     let hits = scored
         .into_iter()
         .map(|(_, index)| {
-            let item = &items[index];
+            let item = items[index].text();
             indices.clear();
             pattern.indices(Utf32Str::new(item, &mut buf), &mut matcher, &mut indices);
             indices.sort_unstable();
@@ -193,6 +210,25 @@ mod tests {
     fn byte_ranges_merges_neighbors_and_skips_out_of_range() {
         assert_eq!(byte_ranges("abcdef", &[0, 1, 3, 9]), [(0, 2), (3, 4)]);
         assert_eq!(byte_ranges("aé", &[1]), [(1, 3)]);
+    }
+
+    #[test]
+    fn bonus_lifts_equal_matches() {
+        struct Boosted(String, u32);
+        impl Candidate for Boosted {
+            fn text(&self) -> &str {
+                &self.0
+            }
+            fn bonus(&self) -> u32 {
+                self.1
+            }
+        }
+        let items = [
+            Boosted("a/main.rs".into(), 0),
+            Boosted("b/main.rs".into(), 10),
+        ];
+        let ranked = rank(&items, "main", 10, || false).unwrap();
+        assert_eq!(ranked.hits[0].index, 1);
     }
 
     #[test]

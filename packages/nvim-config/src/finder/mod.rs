@@ -1,21 +1,40 @@
-//! `;sf`・`:Finder`: カレントディレクトリ以下のファイルをあいまい検索して開くファインダー。
+//! `:Finder {picker}`: ファイル・grep・buffer・履歴などをあいまい検索して選ぶファインダー。
 //!
-//! 入力欄と一覧の2つのfloatを開く。ファイルの列挙と絞り込みは別スレッドで行い、
+//! 入力欄と一覧の2つのfloatを開く。候補の収集と絞り込みは別スレッドで行い、
 //! 入力が変わるたびに前の絞り込みを打ち切る。描画するのは一覧に収まる件数だけ。
 
 mod files;
+mod grep;
+mod item;
 mod matcher;
+mod sources;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::nvim::{
-    self, Buffer, Keymap, Result, Scope, Value, Window, api, call_function, create_namespace, dict,
-    echo_err, exec, get_option, set_keymap, set_option, spawn,
+    self, Buffer, Function, Keymap, Result, Scope, Value, Window, api, call_function,
+    create_namespace, dict, echo_err, exec, get_option, set_keymap, set_option, spawn,
 };
-use matcher::Ranked;
+use item::{Action, Item};
+use sources::{Gather, Kind, LiveSearch};
+
+/// 起動するキーと、開くpicker。
+const KEYMAPS: [(&str, Kind); 12] = [
+    (";sf", Kind::Files),
+    (";sm", Kind::Smart),
+    (";sh", Kind::Recent),
+    (";bf", Kind::Buffers),
+    (";sd", Kind::Dotfiles),
+    (";pl", Kind::Projects),
+    (";gr", Kind::Grep),
+    (";gw", Kind::GrepWord),
+    ("<leader>sH", Kind::CommandHistory),
+    (";ss", Kind::SearchHistory),
+    (";sq", Kind::Quickfix),
+    (";sc", Kind::Colorschemes),
+];
 
 const NAMESPACE: &str = "nvim_config_finder";
 const MATCH_HL: &str = "FinderMatch";
@@ -25,7 +44,7 @@ const STATUS_MARK: i64 = 1;
 
 struct Session {
     id: u64,
-    /// ファインダーを開く前のwindow。ファイルはここで開く。
+    /// ファインダーを開く前のwindow。候補はここで開く。
     origin: Window,
     prompt_buf: Buffer,
     prompt_win: Window,
@@ -33,12 +52,14 @@ struct Session {
     list_win: Window,
     /// 一覧に描画できる行数。
     limit: usize,
-    /// 列挙が終わるまでは`None`。
-    items: Option<Arc<Vec<String>>>,
+    /// 集め終わるまでは`None`。`live`のときは使わない。
+    items: Option<Arc<Vec<Item>>>,
+    /// 入力のたびに集め直すpickerの検索。
+    live: Option<LiveSearch>,
     /// 絞り込みの世代。入力のたびに進め、古い世代の処理は途中でやめる。
     generation: Arc<AtomicU64>,
-    /// 一覧に表示している候補。
-    shown: Vec<String>,
+    /// 一覧に表示している候補の動作。
+    shown: Vec<Action>,
     selected: usize,
 }
 
@@ -60,17 +81,39 @@ fn report(result: Result<()>) {
 }
 
 pub fn setup() -> Result<()> {
-    let keymap = Keymap::new()
-        .noremap()
-        .silent()
-        .desc("ファイルを探す")
-        .callback(|| report(open()));
-    set_keymap("n", ";sf", "", &keymap)?;
-    nvim::create_user_command("Finder", dict([("nargs", 0.into())]), |_| open())
+    for (lhs, kind) in KEYMAPS {
+        let keymap = Keymap::new()
+            .noremap()
+            .silent()
+            .desc(&format!("Finder: {}", kind.name()))
+            .callback(move || report(open(kind)));
+        set_keymap("n", lhs, "", &keymap)?;
+    }
+    let names: Vec<&str> = Kind::ALL.iter().map(|kind| kind.name()).collect();
+    let complete = Function::new(move |_| Ok::<_, nvim::Error>(names.clone()));
+    nvim::create_user_command(
+        "Finder",
+        dict([("nargs", "?".into()), ("complete", complete.into())]),
+        |args| {
+            let name = args.get("args").and_then(Value::as_str).unwrap_or("");
+            let kind = if name.is_empty() {
+                Some(Kind::Files)
+            } else {
+                Kind::from_name(name)
+            };
+            match kind {
+                Some(kind) => report(open(kind)),
+                None => echo_err(&format!("Finder: 不明なpickerです: {name}")),
+            }
+            Ok(())
+        },
+    )
 }
 
-fn open() -> Result<()> {
+fn open(kind: Kind) -> Result<()> {
     close();
+    // カーソル下の単語や今のbufferは、windowを開く前に読む。
+    let picker = sources::build(kind)?;
     // colorschemeの`:hi clear`で消えるため、開くたびに定義する。既存の定義は上書きしない。
     api::<()>(
         "nvim_set_hl",
@@ -82,7 +125,6 @@ fn open() -> Result<()> {
     )?;
 
     let origin = Window::current();
-    let cwd = PathBuf::from(call_function::<String>("getcwd", [])?);
     let layout = Layout::new()?;
 
     let list_buf = scratch_buffer()?;
@@ -97,7 +139,7 @@ fn open() -> Result<()> {
     let prompt_buf = scratch_buffer()?;
     // 補完（blink.cmp）を入力欄で動かさない。
     prompt_buf.set_var("completion", false)?;
-    let prompt_win = Window::open(prompt_buf, true, layout.prompt())?;
+    let prompt_win = Window::open(prompt_buf, true, layout.prompt(&picker.title))?;
 
     let id = NEXT_ID.get() + 1;
     NEXT_ID.set(id);
@@ -110,6 +152,7 @@ fn open() -> Result<()> {
         list_win,
         limit: layout.list_height,
         items: None,
+        live: None,
         generation: Arc::new(AtomicU64::new(0)),
         shown: Vec::new(),
         selected: 0,
@@ -120,7 +163,6 @@ fn open() -> Result<()> {
         prompt_buf.on(&["TextChangedI", "TextChanged"], refresh)?;
         // 一覧をクリックしたときなど、入力欄から離れたら閉じる。
         prompt_buf.on(&["WinLeave"], close)?;
-        set_status(prompt_buf, "読み込み中…")?;
         exec("startinsert")
     })();
     if let Err(err) = ready {
@@ -128,25 +170,38 @@ fn open() -> Result<()> {
         return Err(err);
     }
 
-    let slot = Arc::new(Mutex::new(Vec::new()));
-    let found = slot.clone();
-    spawn(
-        move || *lock(&found) = files::list(&cwd),
-        move || {
-            let items = Arc::new(std::mem::take(&mut *lock(&slot)));
-            let current = with_session(|s| {
-                if s.id == id {
-                    s.items = Some(items);
-                    true
-                } else {
-                    false
-                }
-            });
-            if current == Some(true) {
-                refresh();
-            }
-        },
-    );
+    match picker.gather {
+        Gather::Ready(items) => {
+            with_session(|s| s.items = Some(Arc::new(items)));
+            refresh();
+        }
+        Gather::Live(search) => {
+            with_session(|s| s.live = Some(search));
+            refresh();
+        }
+        Gather::Background(collect) => {
+            set_status(prompt_buf, "読み込み中…")?;
+            let slot = Arc::new(Mutex::new(Vec::new()));
+            let found = slot.clone();
+            spawn(
+                move || *lock(&found) = collect(),
+                move || {
+                    let items = Arc::new(std::mem::take(&mut *lock(&slot)));
+                    let current = with_session(|s| {
+                        if s.id == id {
+                            s.items = Some(items);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if current == Some(true) {
+                        refresh();
+                    }
+                },
+            );
+        }
+    }
     Ok(())
 }
 
@@ -188,7 +243,7 @@ impl Layout {
         })
     }
 
-    fn prompt(&self) -> Value {
+    fn prompt(&self, title: &str) -> Value {
         dict([
             ("relative", "editor".into()),
             ("row", self.row.into()),
@@ -197,7 +252,7 @@ impl Layout {
             ("height", 1.into()),
             ("style", "minimal".into()),
             ("border", "rounded".into()),
-            ("title", " Files ".into()),
+            ("title", format!(" {title} ").into()),
             ("title_pos", "center".into()),
         ])
     }
@@ -217,7 +272,7 @@ impl Layout {
 }
 
 /// 開き方。`<CR>`は今のwindow、`<C-s>`・`<C-v>`・`<C-t>`は分割・タブで開く。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Open {
     Edit,
     Split,
@@ -225,13 +280,56 @@ enum Open {
     Tab,
 }
 
+/// 入力欄のキーで行う、ファインダーを閉じる操作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    Accept(Open),
+    Close,
+}
+
+impl Finish {
+    const ALL: [(&str, Finish); 6] = [
+        ("<CR>", Finish::Accept(Open::Edit)),
+        ("<C-s>", Finish::Accept(Open::Split)),
+        ("<C-v>", Finish::Accept(Open::Vsplit)),
+        ("<C-t>", Finish::Accept(Open::Tab)),
+        ("<Esc>", Finish::Close),
+        ("<C-c>", Finish::Close),
+    ];
+
+    fn run(self) {
+        match self {
+            Finish::Accept(how) => report(accept(how)),
+            Finish::Close => close(),
+        }
+    }
+}
+
+/// `require("nvim_config").finder_finish(n)`の入口。`n`は`Finish::ALL`の位置。
+pub fn finish(index: i64) {
+    if let Some((_, finish)) = usize::try_from(index).ok().and_then(|i| Finish::ALL.get(i)) {
+        finish.run();
+    }
+}
+
 impl Open {
-    fn command(self) -> &'static str {
+    /// ファイルを開くコマンド。
+    fn edit(self) -> &'static str {
         match self {
             Open::Edit => "edit",
             Open::Split => "split",
             Open::Vsplit => "vsplit",
             Open::Tab => "tabedit",
+        }
+    }
+
+    /// bufferやquickfixへ移る前に、移る先のwindowを用意する。
+    fn prepare(self) -> Result<()> {
+        match self {
+            Open::Edit => Ok(()),
+            Open::Split => exec("split"),
+            Open::Vsplit => exec("vsplit"),
+            Open::Tab => exec("tab split"),
         }
     }
 }
@@ -244,37 +342,45 @@ fn set_prompt_keymaps(buf: Buffer) -> Result<()> {
         }
         Ok(())
     };
+    // 挿入モードのまま別のwindowへ移ると、挿入モードを抜けたときにそこでカーソルが
+    // 1文字戻る。先に入力欄で挿入モードを抜けてから実行する。
+    let plain = Keymap::new().noremap().silent().nowait();
+    for (index, (lhs, finish)) in Finish::ALL.into_iter().enumerate() {
+        let rhs = format!("<Esc><Cmd>lua require('nvim_config').finder_finish({index})<CR>");
+        buf.set_keymap("i", lhs, &rhs, &plain)?;
+        let keymap = plain.clone().callback(move || finish.run());
+        buf.set_keymap("n", lhs, "", &keymap)?;
+    }
     let both: &[&str] = &["i", "n"];
-    map(both, "<CR>", || report(accept(Open::Edit)))?;
-    map(both, "<C-s>", || report(accept(Open::Split)))?;
-    map(both, "<C-v>", || report(accept(Open::Vsplit)))?;
-    map(both, "<C-t>", || report(accept(Open::Tab)))?;
     for lhs in ["<C-n>", "<Down>"] {
         map(both, lhs, || report(select(1)))?;
     }
     for lhs in ["<C-p>", "<Up>"] {
         map(both, lhs, || report(select(-1)))?;
     }
-    map(both, "<Esc>", close)?;
-    map(both, "<C-c>", close)?;
     map(&["n"], "q", close)?;
     Ok(())
 }
 
+/// 一覧の1行。
+struct Row {
+    text: String,
+    ranges: Vec<(usize, usize)>,
+    action: Action,
+}
+
 /// 入力欄の内容で絞り込み直す。結果は別スレッドから戻ったときに描画する。
 fn refresh() {
-    let Some((id, prompt_buf, items, generation, limit)) = with_session(|s| {
+    let Some((id, prompt_buf, items, live, generation, limit)) = with_session(|s| {
         (
             s.id,
             s.prompt_buf,
             s.items.clone(),
+            s.live.clone(),
             s.generation.clone(),
             s.limit,
         )
     }) else {
-        return;
-    };
-    let Some(items) = items else {
         return;
     };
     let query = prompt_buf
@@ -286,33 +392,84 @@ fn refresh() {
     let current = generation.fetch_add(1, Ordering::AcqRel) + 1;
     let slot = Arc::new(Mutex::new(None));
     let result = slot.clone();
-    let worker_items = items.clone();
-    spawn(
-        move || {
+    let work: Box<dyn FnOnce() -> Option<(Vec<Row>, String)> + Send> = if let Some(search) = live {
+        Box::new(move || {
             let cancelled = || generation.load(Ordering::Acquire) != current;
-            *lock(&result) = matcher::rank(&worker_items, &query, limit, cancelled);
-        },
+            search(&query, &cancelled).map(|found| live_rows(found, limit))
+        })
+    } else if let Some(items) = items {
+        Box::new(move || {
+            let cancelled = || generation.load(Ordering::Acquire) != current;
+            let ranked = matcher::rank(&items, &query, limit, cancelled)?;
+            let rows = ranked
+                .hits
+                .into_iter()
+                .map(|hit| {
+                    let item = &items[hit.index];
+                    // 入力が空なら、集めたときの強調（grepの一致）を使う。
+                    let ranges = if query.trim().is_empty() {
+                        item.marks.clone()
+                    } else {
+                        hit.ranges
+                    };
+                    Row {
+                        text: item.text.clone(),
+                        ranges,
+                        action: item.action.clone(),
+                    }
+                })
+                .collect();
+            Some((rows, format!("{}/{}", ranked.matched, items.len())))
+        })
+    } else {
+        // まだ集め終わっていない。集め終わったときに呼び直される。
+        return;
+    };
+    spawn(
+        move || *lock(&result) = work(),
         move || {
-            let Some(ranked) = lock(&slot).take() else {
+            let Some((rows, status)) = lock(&slot).take() else {
                 return;
             };
             let fresh =
                 with_session(|s| s.id == id && s.generation.load(Ordering::Acquire) == current);
             if fresh == Some(true) {
-                report(render(&items, ranked));
+                report(render(rows, &status));
             }
         },
     );
 }
 
-fn render(items: &[String], ranked: Ranked) -> Result<()> {
-    let shown: Vec<String> = ranked
-        .hits
-        .iter()
-        .map(|hit| items[hit.index].clone())
+/// grepの結果を、検索の順のまま一覧に収まる件数だけ行にする。
+fn live_rows(found: grep::Found, limit: usize) -> (Vec<Row>, String) {
+    let status = match &found.error {
+        Some(error) => error
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect(),
+        None if found.truncated => format!("{}+", found.items.len()),
+        None => found.items.len().to_string(),
+    };
+    let rows = found
+        .items
+        .into_iter()
+        .take(limit)
+        .map(|item| Row {
+            text: item.text,
+            ranges: item.marks,
+            action: item.action,
+        })
         .collect();
+    (rows, status)
+}
+
+fn render(rows: Vec<Row>, status: &str) -> Result<()> {
+    let actions: Vec<Action> = rows.iter().map(|row| row.action.clone()).collect();
     let Some((prompt_buf, list_buf, list_win)) = with_session(|s| {
-        s.shown = shown.clone();
+        s.shown = actions;
         s.selected = 0;
         (s.prompt_buf, s.list_buf, s.list_win)
     }) else {
@@ -321,13 +478,13 @@ fn render(items: &[String], ranked: Ranked) -> Result<()> {
 
     let ns = create_namespace(NAMESPACE)?;
     list_buf.clear_namespace(ns)?;
-    list_buf.set_lines(if shown.is_empty() {
-        vec![String::new()]
-    } else {
-        shown
-    })?;
-    for (line, hit) in ranked.hits.iter().enumerate() {
-        for &(start, end) in &hit.ranges {
+    let mut lines: Vec<String> = rows.iter().map(|row| row.text.replace('\n', " ")).collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    list_buf.set_lines(lines)?;
+    for (line, row) in rows.iter().enumerate() {
+        for &(start, end) in &row.ranges {
             list_buf.set_extmark(
                 ns,
                 line,
@@ -339,7 +496,7 @@ fn render(items: &[String], ranked: Ranked) -> Result<()> {
     if list_win.is_valid() {
         list_win.set_cursor(1, 0)?;
     }
-    set_status(prompt_buf, &format!("{}/{}", ranked.matched, items.len()))
+    set_status(prompt_buf, status)
 }
 
 /// 入力欄の右端に件数などを出す。
@@ -376,15 +533,60 @@ fn select(delta: i64) -> Result<()> {
     Ok(())
 }
 
-/// 選択中のファイルを開く。候補がなければ閉じるだけ。
+/// 選択中の候補を実行する。候補がなければ閉じるだけ。
 fn accept(how: Open) -> Result<()> {
-    let path = with_session(|s| s.shown.get(s.selected).cloned()).flatten();
+    let action = with_session(|s| s.shown.get(s.selected).cloned()).flatten();
     close();
-    let Some(path) = path else {
-        return Ok(());
-    };
-    let escaped: String = call_function("fnameescape", [path.into()])?;
-    exec(&format!("{} {escaped}", how.command()))
+    match action {
+        Some(action) => perform(action, how),
+        None => Ok(()),
+    }
+}
+
+/// 候補の動作を実行する。ファイル・buffer・quickfix以外では`how`を使わない。
+fn perform(action: Action, how: Open) -> Result<()> {
+    match action {
+        Action::File { path, pos } => {
+            // カレントディレクトリの中なら、buffer名を相対パスにする。
+            let path: String = call_function(
+                "fnamemodify",
+                [path.to_string_lossy().into_owned().into(), ":.".into()],
+            )?;
+            let escaped: String = call_function("fnameescape", [path.into()])?;
+            exec(&format!("{} {escaped}", how.edit()))?;
+            if let Some((line, col)) = pos {
+                // 行が消えているなどで移れなくても、ファイルは開いたままにする。
+                if Window::current().set_cursor(line, col).is_ok() {
+                    exec("normal! zv")?;
+                }
+            }
+            Ok(())
+        }
+        Action::Buffer(buf) => {
+            how.prepare()?;
+            exec(&format!("buffer {buf}"))
+        }
+        Action::Quickfix(index) => {
+            how.prepare()?;
+            exec(&format!("cc {index}"))
+        }
+        // 入力したのと同じように実行し、履歴にも残す。
+        Action::Command(cmd) => feed(&format!(":{cmd}\r")),
+        Action::Search(pattern) => feed(&format!("/{pattern}\r")),
+        Action::Colorscheme(name) => exec(&format!("colorscheme {name}")),
+        Action::Project(root) => {
+            let root = root.to_string_lossy().into_owned();
+            let escaped: String = call_function("fnameescape", [root.into()])?;
+            exec(&format!("tcd {escaped}"))?;
+            open(Kind::Files)
+        }
+        Action::None => Ok(()),
+    }
+}
+
+/// キーを入力したものとして送る（mappingは使わない）。
+fn feed(keys: &str) -> Result<()> {
+    call_function("feedkeys", [keys.into(), "nt".into()])
 }
 
 /// 閉じて、開く前のwindowへ戻る。開いていなければ何もしない。
