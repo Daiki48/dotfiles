@@ -18,14 +18,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Pr => "PR",
             Kind::Issue => "Issue",
         }
     }
 
-    fn path(self) -> &'static str {
+    pub fn path(self) -> &'static str {
         match self {
             Kind::Pr => "pr",
             Kind::Issue => "issue",
@@ -131,7 +131,7 @@ pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
 }
 
 /// 確認のダイアログ。`vim.fn.confirm`を経由し、「はい」なら`true`。既定は「いいえ」。
-fn confirm(message: &str) -> bool {
+pub fn confirm(message: &str) -> bool {
     call_function::<i64>(
         "luaeval",
         ["vim.fn.confirm(_A, '&Yes\\n&No', 2)".into(), message.into()],

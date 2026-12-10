@@ -6,6 +6,7 @@ mod ci;
 mod comment;
 mod diff;
 mod discussions;
+mod edit;
 mod git;
 mod github;
 mod issues;
@@ -211,6 +212,10 @@ const SESSION_HOOKS: sessions::Hooks = sessions::Hooks {
     cwd: || cwd().ok(),
 };
 
+const EDIT_HOOKS: edit::Hooks = edit::Hooks {
+    saved: COMMENT_HOOKS.posted,
+};
+
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
@@ -274,7 +279,13 @@ fn map_comment(buf: Buffer, kind: comment::Kind, number: u64) -> Result<()> {
             report(comment::open(kind, number, dir));
         }
     });
-    buf.set_keymap("n", "c", "", &keymap)
+    buf.set_keymap("n", "c", "", &keymap)?;
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        if let Ok(dir) = cwd() {
+            report(edit::open(kind, number, dir, EDIT_HOOKS));
+        }
+    });
+    buf.set_keymap("n", "e", "", &keymap)
 }
 
 /// autocmdから呼ばれる再描画。ハーネスが未作成なら何もしない。

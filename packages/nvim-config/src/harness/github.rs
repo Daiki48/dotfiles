@@ -85,6 +85,42 @@ pub fn graphql<T: DeserializeOwned>(
     serde_json::from_slice(&output.stdout).map_err(|err| format!("応答を解釈できません: {err}"))
 }
 
+/// `gh`を実行する。`input`があればstdinで渡す（本文をコマンドラインやログに出さない）。
+/// 失敗したら、stderrの最初の行を返す。
+pub fn gh(cwd: &Path, args: &[String], input: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new("gh")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("ghを実行できません: {err}"))?;
+    if let Some(input) = input {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ghへ本文を渡せません".to_string())?;
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|err| format!("ghへ本文を渡せません: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("ghの終了を待てません: {err}"))?;
+    if !output.status.success() {
+        return Err(first_line(&output.stderr));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// PRまたはIssueにコメントを投稿し、投稿したコメントのURLを返す（PRもIssueと同じAPI）。
 /// 本文はJSONにしてstdinで渡し、コマンドラインやログに出さない。
 pub fn post_comment(cwd: &Path, number: u64, body: &str) -> Result<String, String> {
