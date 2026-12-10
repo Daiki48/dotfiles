@@ -6,11 +6,104 @@ use std::process::{Command, Stdio};
 
 use crate::utils::{create_symlink, run_command};
 
-// skills/, agents/ はディレクトリ単位でsymlinkし、中身の個別管理を不要にする
-const CLAUDE_DIRS: &[(&str, &str)] = &[
-    (".claude/skills", ".claude/skills"),
-    (".claude/agents", ".claude/agents"),
-];
+// agents/ はディレクトリ単位でsymlinkし、中身の個別管理を不要にする。
+const CLAUDE_DIRS: &[(&str, &str)] = &[(".claude/agents", ".claude/agents")];
+// ~/.claude/skills にはClaude Codeがアカウント同期したskill（synced/）を書き込む。
+// ディレクトリごとリンクすると、それが公開リポジトリの作業ツリーへ入るため、
+// ~/.claude/skills は通常のディレクトリに保ち、管理するskillだけを1件ずつリンクする。
+const CLAUDE_SKILLS: &str = ".claude/skills";
+
+// Claude Codeが ~/.claude/skills 直下に作る同期skillの置き場所。
+const SYNCED_SKILLS: &str = "synced";
+
+fn is_managed_skill(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name != SYNCED_SKILLS) && path.join("SKILL.md").is_file()
+}
+
+fn link_skills(dotfiles: &Path, home: &Path) -> Result<()> {
+    let source_root = dotfiles.join(CLAUDE_SKILLS);
+    let destination_root = home.join(CLAUDE_SKILLS);
+    match fs::symlink_metadata(&destination_root) {
+        Ok(metadata) if metadata.is_symlink() => {
+            // 旧セットアップが作ったディレクトリ単位のリンクだけを置き換える。
+            let target = fs::read_link(&destination_root)?;
+            anyhow::ensure!(
+                target == source_root,
+                "{} は想定外のリンクです: {}（想定: {}）。このdotfilesのcheckoutから実行するか、リンクを外してから再実行してください",
+                destination_root.display(),
+                target.display(),
+                source_root.display()
+            );
+            // 旧リンク経由でClaude Codeが書いた同期skillは公開作業ツリー側にある。
+            // 自動で移さず、利用者が確認して ~/.claude/skills へ戻せるよう止める。
+            let synced = source_root.join(SYNCED_SKILLS);
+            anyhow::ensure!(
+                fs::symlink_metadata(&synced).is_err(),
+                "{} にClaude Codeの同期skillがあります。commitせずに内容を確認し、リンクを外した {} へ移してから再実行してください",
+                synced.display(),
+                destination_root.display()
+            );
+            fs::remove_file(&destination_root)?;
+            fs::create_dir(&destination_root)?;
+            println!(
+                "- Replaced the directory link {} with per-skill links.",
+                destination_root.display()
+            );
+        }
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir(),
+            "{} はディレクトリではありません",
+            destination_root.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&destination_root)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    // このセットアップが作ったと判断できるリンク（`.../.claude/skills/<同じ名前>`を指す）のうち、
+    // 参照先が消えたもの（削除したskillや片付けたworktree）だけを外す。利用者のリンクは残す。
+    for entry in fs::read_dir(&destination_root)? {
+        let path = entry?.path();
+        let created_by_setup = fs::read_link(&path).is_ok_and(|target| {
+            target.is_absolute()
+                && target.file_name() == path.file_name()
+                && target
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with(CLAUDE_SKILLS))
+        });
+        if created_by_setup && fs::metadata(&path).is_err() {
+            fs::remove_file(&path)?;
+            println!("- Removed dangling skill link {}.", path.display());
+        }
+    }
+
+    let mut skills = fs::read_dir(&source_root)
+        .with_context(|| format!("Failed to read {}", source_root.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    skills.retain(|path| is_managed_skill(path));
+    skills.sort();
+    for source in skills {
+        let destination = destination_root.join(source.file_name().context("skill name")?);
+        match fs::symlink_metadata(&destination) {
+            Ok(_) if fs::read_link(&destination).is_ok_and(|target| target == source) => {}
+            Ok(_) => println!(
+                "- Skipped {}: it already exists and is not a link to {}.",
+                destination.display(),
+                source.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&source, &destination)
+                    .with_context(|| format!("Failed to link {}", destination.display()))?;
+                println!("- Linked {}.", destination.display());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
 
 /// Claude Codeがインストールされているか確認
 fn is_claude_installed() -> bool {
@@ -232,7 +325,9 @@ pub fn setup() -> Result<()> {
         create_symlink(".claude/settings.local.json", ".claude/settings.local.json")?;
     }
 
-    // 5. ディレクトリのsymlink作成（skills/, agents/）
+    // 5. skillは1件ずつ、agents/ はディレクトリ単位でsymlinkする
+    println!("\nLinking skills...");
+    link_skills(&std::env::current_dir()?, &home)?;
     println!("\nLinking directories...");
     for (source, dest) in CLAUDE_DIRS {
         create_symlink(source, dest)?;
@@ -250,6 +345,135 @@ pub fn setup() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    struct TempRoot(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn temp_root(name: &str) -> TempRoot {
+        let root = std::env::temp_dir().join(format!(
+            "claude-skills-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for skill in ["alpha", "beta"] {
+            let directory = root.join("dotfiles/.claude/skills").join(skill);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), "x").unwrap();
+        }
+        fs::create_dir_all(root.join("dotfiles/.claude/skills/no-skill-file")).unwrap();
+        fs::write(root.join("dotfiles/.claude/skills/README.md"), "x").unwrap();
+        fs::create_dir_all(root.join("home/.claude")).unwrap();
+        TempRoot(root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skills_are_linked_one_by_one_without_touching_existing_entries() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("existing");
+        let (dotfiles, home) = (root.0.join("dotfiles"), root.0.join("home"));
+        let skills = home.join(".claude/skills");
+        fs::create_dir_all(skills.join("synced/account")).unwrap();
+        fs::create_dir_all(skills.join("beta")).unwrap();
+        symlink(
+            root.0.join("old-worktree/.claude/skills/removed"),
+            skills.join("removed"),
+        )
+        .unwrap();
+        symlink(root.0.join("elsewhere"), skills.join("personal")).unwrap();
+        fs::create_dir_all(root.0.join("custom")).unwrap();
+        symlink(root.0.join("custom"), skills.join("custom")).unwrap();
+
+        link_skills(&dotfiles, &home).unwrap();
+        link_skills(&dotfiles, &home).unwrap();
+
+        assert!(!fs::symlink_metadata(&skills).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_link(skills.join("alpha")).unwrap(),
+            dotfiles.join(".claude/skills/alpha")
+        );
+        // 既存の実体と、存在する別の参照先は上書きしない。
+        assert!(
+            !fs::symlink_metadata(skills.join("beta"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(skills.join("custom")).unwrap(),
+            root.0.join("custom")
+        );
+        assert!(skills.join("synced/account").is_dir());
+        // セットアップが作った参照先のないリンクだけを外し、SKILL.mdのないものはskillとして扱わない。
+        assert!(fs::symlink_metadata(skills.join("removed")).is_err());
+        assert_eq!(
+            fs::read_link(skills.join("personal")).unwrap(),
+            root.0.join("elsewhere")
+        );
+        assert!(fs::symlink_metadata(skills.join("no-skill-file")).is_err());
+        assert!(fs::symlink_metadata(skills.join("README.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synced_skills_in_the_repository_are_never_linked() {
+        let root = temp_root("synced");
+        let (dotfiles, home) = (root.0.join("dotfiles"), root.0.join("home"));
+        let synced = dotfiles.join(".claude/skills/synced");
+        fs::create_dir_all(&synced).unwrap();
+        fs::write(synced.join("SKILL.md"), "x").unwrap();
+
+        link_skills(&dotfiles, &home).unwrap();
+        assert!(fs::symlink_metadata(home.join(".claude/skills/synced")).is_err());
+        assert!(fs::read_link(home.join(".claude/skills/alpha")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_directory_link_is_replaced_only_when_safe() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("legacy");
+        let (dotfiles, home) = (root.0.join("dotfiles"), root.0.join("home"));
+        let skills = home.join(".claude/skills");
+        let synced = dotfiles.join(".claude/skills/synced/account");
+        symlink(dotfiles.join(".claude/skills"), &skills).unwrap();
+
+        // 旧リンク経由で同期skillが書かれていたら、何も変えずに止まる。
+        fs::create_dir_all(&synced).unwrap();
+        let error = link_skills(&dotfiles, &home).unwrap_err().to_string();
+        assert!(error.contains("同期skill"), "{error}");
+        assert!(fs::symlink_metadata(&skills).unwrap().is_symlink());
+        assert!(synced.is_dir());
+        fs::remove_dir_all(dotfiles.join(".claude/skills/synced")).unwrap();
+
+        link_skills(&dotfiles, &home).unwrap();
+        assert!(fs::symlink_metadata(&skills).unwrap().is_dir());
+        assert_eq!(
+            fs::read_link(skills.join("beta")).unwrap(),
+            dotfiles.join(".claude/skills/beta")
+        );
+
+        fs::remove_dir_all(&skills).unwrap();
+        symlink(root.0.join("elsewhere"), &skills).unwrap();
+        let error = link_skills(&dotfiles, &home).unwrap_err().to_string();
+        assert!(error.contains("想定外のリンク"), "{error}");
+        assert_eq!(fs::read_link(&skills).unwrap(), root.0.join("elsewhere"));
+
+        fs::remove_file(&skills).unwrap();
+        fs::write(&skills, "x").unwrap();
+        assert!(link_skills(&dotfiles, &home).is_err());
+        assert_eq!(fs::read_to_string(&skills).unwrap(), "x");
+    }
 
     #[test]
     fn merges_managed_keys_once_and_keeps_personal_settings() {
