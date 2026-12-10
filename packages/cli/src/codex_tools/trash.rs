@@ -2,8 +2,12 @@
 //!
 //! repository内のpathは、そのrepositoryの主checkout直下の`.codex-trash/`へ移す
 //! （worktreeを消しても退避物が残るように、worktreeではなく主checkoutに置く）。
+//! 主checkoutが分からないrepositoryや、Docker buildの除外が無いrepository、
 //! repository外のpathは共通の`$XDG_DATA_HOME/codex-trash/`（既定は`~/.local/share`）へ移す。
 //! 退避1件ごとに`<日時>-<番号>/`を作り、`data/`に本体、`manifest.json`に元のpathなどを書く。
+//!
+//! gitの管理情報（`.git`とその中、bare repository）と、worktree・submoduleを含むdirectoryは
+//! 動かすとrepositoryが壊れるので拒否する。
 
 use std::ffi::OsString;
 use std::fs;
@@ -19,11 +23,11 @@ use super::agent_guard;
 
 type Result<T> = std::result::Result<T, String>;
 
-const USAGE: &str = "usage:\n  codex-trash put [--reason <理由>] <path>...\n  codex-trash list\n  codex-trash restore <id>...\n  codex-trash empty [--yes] [<id>...]\n\n\
+const USAGE: &str = "usage:\n  codex-trash put [--reason <理由>] <path>...\n  codex-trash list\n  codex-trash restore <id>...\n  codex-trash empty [--yes] (--all | <id>...)\n\n\
 put: 削除せずにゴミ箱へ移す。repository内は主checkoutの.codex-trash/、外は共通の場所へ。\n\
 list: 退避した物の一覧（id、日時、エージェント、元のpath、理由）。\n\
 restore: 元の場所が空いていれば戻す。\n\
-empty: 物理削除する。--yesが無ければ対象を表示するだけ。idを省くと全件。";
+empty: 物理削除する。--yesが無ければ対象を表示するだけ。全件は--allで指定する。";
 
 const REPO_TRASH: &str = ".codex-trash";
 const MANIFEST: &str = "manifest.json";
@@ -101,16 +105,40 @@ fn put_command(global: &Path, args: &[String]) -> Result<()> {
     }
     let cwd = std::env::current_dir().map_err(|e| format!("current directoryを読めません: {e}"))?;
     let home = home::home_dir().ok_or("homeを特定できません")?;
-    // 1つでも退避できないpathがあれば、何も動かさない。
-    let plans = paths
-        .iter()
-        .map(|path| plan(global, &home, &cwd, path))
-        .collect::<Result<Vec<_>>>()?;
-    for plan in plans {
-        let entry = put(&plan, &reason, &cwd)?;
-        println!("{}\t{}", entry.display(), plan.source.display());
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    for (entry, source) in put_all(global, &home, &cwd, &paths, &reason)? {
+        println!("{}\t{}", entry.display(), source.display());
     }
     Ok(())
+}
+
+/// すべてのpathを検査してから順に退避する。1つでも拒否なら何も動かさない。
+fn put_all(
+    global: &Path,
+    home: &Path,
+    cwd: &Path,
+    paths: &[&str],
+    reason: &str,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let plans = paths
+        .iter()
+        .map(|path| plan(global, home, cwd, path))
+        .collect::<Result<Vec<_>>>()?;
+    for (i, a) in plans.iter().enumerate() {
+        for b in &plans[i + 1..] {
+            if a.source.starts_with(&b.source) || b.source.starts_with(&a.source) {
+                return Err(format!(
+                    "{}と{}が重なっています",
+                    a.source.display(),
+                    b.source.display()
+                ));
+            }
+        }
+    }
+    plans
+        .iter()
+        .map(|plan| put(plan, reason, cwd).map(|entry| (entry, plan.source.clone())))
+        .collect()
 }
 
 /// 1つのpathを退避する計画。
@@ -123,23 +151,19 @@ struct Plan {
     global: PathBuf,
 }
 
-/// `..`や`.`を、symlinkを辿らずに取り除く。
-fn normalize(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                result.pop();
-            }
-            Component::CurDir => {}
-            other => result.push(other),
-        }
-    }
-    result
-}
-
 fn plan(global: &Path, home: &Path, cwd: &Path, raw: &str) -> Result<Plan> {
-    let source = normalize(&cwd.join(raw));
+    // `..`はsymlinkの先で解釈するshellと結果が変わるので受け付けない。
+    if Path::new(raw)
+        .components()
+        .any(|c| c == Component::ParentDir)
+    {
+        return Err(format!("{raw}: `..`を含まないpathで指定してください"));
+    }
+    let source: PathBuf = cwd
+        .join(raw)
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
     fs::symlink_metadata(&source).map_err(|e| format!("{}: 読めません: {e}", source.display()))?;
     let parent = source
         .parent()
@@ -149,35 +173,39 @@ fn plan(global: &Path, home: &Path, cwd: &Path, raw: &str) -> Result<Plan> {
     let real_parent =
         fs::canonicalize(parent).map_err(|e| format!("{}: 読めません: {e}", parent.display()))?;
     let real = real_parent.join(source.file_name().unwrap_or_default());
+    let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     if home.starts_with(&real) {
         return Err(format!("{}: homeとその上は退避できません", real.display()));
     }
-    // worktreeを丸ごと動かすとgitの登録が壊れる。
-    if real.join(".git").is_file() {
-        return Err(format!(
-            "{}: worktreeは`git worktree remove`で片付けてください",
-            real.display()
-        ));
+    if real.components().any(|c| c.as_os_str() == ".git")
+        || inside_git_dir(&real_parent)
+        || (real.is_dir() && !real.is_symlink() && inside_git_dir(&real))
+    {
+        return Err(format!("{}: gitの管理情報は退避できません", real.display()));
+    }
+    if !real.is_symlink() && real.is_dir() {
+        nested_checkouts(&real)?;
     }
     let repository = repository_of(&real_parent);
     let (root, exclude) = match &repository {
         Some(repo) => {
-            if repo.top.starts_with(&real) || repo.main.starts_with(&real) {
+            if repo.top.starts_with(&real) || real.starts_with(&repo.common) {
                 return Err(format!(
-                    "{}: repository全体は退避できません",
+                    "{}: repository全体・gitの管理情報は退避できません",
                     real.display()
                 ));
             }
-            if real.starts_with(&repo.common) || real.file_name() == Some(".git".as_ref()) {
-                return Err(format!("{}: .gitは退避できません", real.display()));
+            match &repo.main {
+                Some(main) if docker_ignores_trash(main) => (
+                    main.join(REPO_TRASH),
+                    Some(repo.common.join("info/exclude")),
+                ),
+                _ => (global.to_path_buf(), None),
             }
-            (
-                repo.main.join(REPO_TRASH),
-                Some(repo.common.join("info/exclude")),
-            )
         }
         None => (global.to_path_buf(), None),
     };
+    fs::create_dir_all(global).map_err(|e| format!("{}: 作れません: {e}", global.display()))?;
     let global_real = fs::canonicalize(global).unwrap_or_else(|_| global.to_path_buf());
     for trash in [&root, &global_real] {
         if real.starts_with(trash) || trash.starts_with(&real) {
@@ -195,38 +223,99 @@ fn plan(global: &Path, home: &Path, cwd: &Path, raw: &str) -> Result<Plan> {
     })
 }
 
+fn git(directory: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    String::from_utf8(output.stdout).ok()
+}
+
+/// `directory`がgit directory（`.git`の中やbare repository）の中か。
+fn inside_git_dir(directory: &Path) -> bool {
+    git(directory, &["rev-parse", "--is-inside-git-dir"]).is_some_and(|out| out.trim() == "true")
+}
+
+/// directoryの下に、動かすと登録が壊れるcheckout（worktree・submodule、
+/// linked worktreeを持つrepository）があれば拒否する。symlinkは辿らない。
+fn nested_checkouts(directory: &Path) -> Result<()> {
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(children) = fs::read_dir(&current) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            let Ok(kind) = child.file_type() else {
+                continue;
+            };
+            if child.file_name() == ".git" {
+                let linked = kind.is_file()
+                    || fs::read_dir(path.join("worktrees"))
+                        .is_ok_and(|mut entries| entries.next().is_some());
+                if linked {
+                    return Err(format!(
+                        "{}: worktree・submoduleを含むdirectoryは退避できません（`git worktree remove`などで片付けてください）",
+                        current.display()
+                    ));
+                }
+            } else if kind.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Docker buildの対象になり得るrepositoryでは、`.dockerignore`がゴミ箱を除外しているか。
+fn docker_ignores_trash(main: &Path) -> bool {
+    let ignore = main.join(".dockerignore");
+    let docker = ignore.exists()
+        || fs::read_dir(main).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("dockerfile")
+                    || name.starts_with("containerfile")
+                    || name.contains("compose.y")
+            })
+        });
+    !docker
+        || fs::read_to_string(ignore).is_ok_and(|text| {
+            text.lines()
+                .any(|line| line.trim().trim_matches('/') == REPO_TRASH)
+        })
+}
+
 struct Repository {
     /// pathを含むcheckout（worktreeならそのworktree）。
     top: PathBuf,
     /// 共通のgit directory。
     common: PathBuf,
-    /// 主checkout。
-    main: PathBuf,
+    /// 主checkout。bareや`--separate-git-dir`では分からない。
+    main: Option<PathBuf>,
 }
 
 fn repository_of(directory: &Path) -> Option<Repository> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args([
+    let text = git(
+        directory,
+        &[
             "rev-parse",
             "--path-format=absolute",
             "--show-toplevel",
             "--git-common-dir",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let text = String::from_utf8(output.stdout).ok()?;
+        ],
+    )?;
     let mut lines = text.lines();
     let top = fs::canonicalize(lines.next()?).ok()?;
     let common = fs::canonicalize(lines.next()?).ok()?;
-    // bareやGIT_DIRが別の場所なら主checkoutが分からないので、共通の場所を使う。
     let main = common
         .parent()
-        .filter(|_| common.file_name() == Some(".git".as_ref()))?
-        .to_path_buf();
+        .filter(|_| common.file_name() == Some(".git".as_ref()))
+        .map(Path::to_path_buf);
     Some(Repository { top, common, main })
 }
 
@@ -237,7 +326,7 @@ fn put(plan: &Plan, reason: &str, cwd: &Path) -> Result<PathBuf> {
     }
     let entry = create_entry(&plan.root)?;
     let name = plan.source.file_name().unwrap_or_default();
-    let manifest = json!({
+    let mut manifest = json!({
         "version": 1,
         "original": plan.source.to_string_lossy(),
         "trashed_at": agent_guard::timestamp(),
@@ -245,17 +334,33 @@ fn put(plan: &Plan, reason: &str, cwd: &Path) -> Result<PathBuf> {
         "reason": reason,
         "cwd": cwd.to_string_lossy(),
     });
-    let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    fs::write(entry.join(MANIFEST), text + "\n")
-        .map_err(|e| format!("{}: 書けません: {e}", entry.display()))?;
+    write_manifest(&entry, &manifest)?;
     let data = entry.join(DATA);
     fs::create_dir(&data).map_err(|e| format!("{}: 作れません: {e}", data.display()))?;
-    if let Err(error) = move_path(&plan.source, &data.join(name)) {
-        // 動かせなかった退避は残さない（中身は空なのでここで消してよい）。
-        let _ = fs::remove_dir_all(&entry);
-        return Err(format!("{}: 移せません: {error}", plan.source.display()));
+    match move_path(&plan.source, &data.join(name)) {
+        Ok(Moved::Whole) => Ok(entry),
+        Ok(Moved::SourceLeft(error)) => {
+            // 複製は済んでいるので、退避は残す。元に残った分を知らせる。
+            manifest["source_left"] = json!(error.to_string());
+            write_manifest(&entry, &manifest)?;
+            eprintln!(
+                "codex-trash: {}: 複製は退避しましたが、元の一部を消せませんでした: {error}",
+                plan.source.display()
+            );
+            Ok(entry)
+        }
+        Err(error) => {
+            // `data/`には何も残っていない（複製の途中失敗は複製側で片付ける）。
+            let _ = fs::remove_dir_all(&entry);
+            Err(format!("{}: 移せません: {error}", plan.source.display()))
+        }
     }
-    Ok(entry)
+}
+
+fn write_manifest(entry: &Path, manifest: &Value) -> Result<()> {
+    let text = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+    fs::write(entry.join(MANIFEST), text + "\n")
+        .map_err(|e| format!("{}: 書けません: {e}", entry.display()))
 }
 
 /// `<日時>-<番号>`のdirectoryを作る。並行して動いても重ならない。
@@ -322,19 +427,69 @@ fn register(global: &Path, root: &Path) -> Result<()> {
     writeln!(file, "{line}").map_err(|e| format!("{}: 書けません: {e}", path.display()))
 }
 
-/// renameで移す。別のfile systemなら複製してから元を消す。
-fn move_path(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            if let Err(error) = copy_tree(from, to) {
-                let _ = remove(to);
-                return Err(error);
-            }
-            remove(from)
-        }
+/// 移した結果。
+#[derive(Debug)]
+enum Moved {
+    Whole,
+    /// 複製は完了したが、元の一部を消せなかった。
+    SourceLeft(io::Error),
+}
+
+/// 移す先に何かあれば上書きせずに失敗する。別のfile systemなら複製してから元を消す。
+fn move_path(from: &Path, to: &Path) -> io::Result<Moved> {
+    match rename_noreplace(from, to) {
+        Ok(()) => Ok(Moved::Whole),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_then_remove(from, to),
         Err(e) => Err(e),
     }
+}
+
+fn copy_then_remove(from: &Path, to: &Path) -> io::Result<Moved> {
+    copy_new(from, to)?;
+    Ok(match remove(from) {
+        Ok(()) => Moved::Whole,
+        Err(error) => Moved::SourceLeft(error),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: 2つのpathはNUL終端の有効な文字列で、呼び出しの間だけ使われる。
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EINVAL) {
+        // RENAME_NOREPLACEに対応しないfile system。
+        return rename_checked(from, to);
+    }
+    Err(error)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    rename_checked(from, to)
+}
+
+fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -346,8 +501,9 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// symlinkは辿らずにsymlinkとして複製する。
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+/// `to`を新しく作って複製する（既にあれば何も作らずに失敗する）。途中で失敗したら、
+/// 自分で作った分だけを消す。symlinkは辿らずにsymlinkとして複製する。
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     let kind = meta.file_type();
     if kind.is_symlink() {
@@ -358,13 +514,30 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     }
     if kind.is_dir() {
         fs::create_dir(to)?;
-        for child in fs::read_dir(from)? {
-            let child = child?;
-            copy_tree(&child.path(), &to.join(child.file_name()))?;
+        let filled = (|| {
+            for child in fs::read_dir(from)? {
+                let child = child?;
+                copy_new(&child.path(), &to.join(child.file_name()))?;
+            }
+            fs::set_permissions(to, meta.permissions())
+        })();
+        if filled.is_err() {
+            let _ = fs::remove_dir_all(to);
         }
-        fs::set_permissions(to, meta.permissions())
+        filled
     } else if kind.is_file() {
-        fs::copy(from, to).map(|_| ())
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let filled = (|| {
+            io::copy(&mut fs::File::open(from)?, &mut output)?;
+            output.set_permissions(meta.permissions())
+        })();
+        if filled.is_err() {
+            let _ = fs::remove_file(to);
+        }
+        filled
     } else {
         Err(io::Error::other(format!(
             "{}: 通常のfile・directory・symlink以外は複製できません",
@@ -372,6 +545,30 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         )))
     }
 }
+
+/// 物理削除の前に、書き込みできないdirectoryを書き込めるようにする。symlinkは辿らない。
+#[cfg(unix)]
+fn make_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mut permissions = meta.permissions();
+    permissions.set_mode(permissions.mode() | 0o700);
+    let _ = fs::set_permissions(path, permissions);
+    if let Ok(children) = fs::read_dir(path) {
+        for child in children.flatten() {
+            make_writable(&child.path());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_writable(_path: &Path) {}
 
 /// 退避した1件。
 struct Entry {
@@ -465,15 +662,23 @@ fn restore_command(global: &Path, ids: &[String]) -> Result<()> {
     let entries = entries(global);
     for entry in select(&entries, ids)? {
         let original = PathBuf::from(entry.field("original"));
-        if fs::symlink_metadata(&original).is_ok() {
-            return Err(format!("{}: 元の場所が空いていません", original.display()));
-        }
         let data = entry
             .data()
             .ok_or_else(|| format!("{}: 中身がありません", entry.id()))?;
-        move_path(&data, &original)
-            .map_err(|e| format!("{}: 戻せません: {e}", original.display()))?;
-        remove(&entry.path).map_err(|e| format!("{}: 片付けられません: {e}", entry.id()))?;
+        match move_path(&data, &original) {
+            Ok(Moved::Whole) => {
+                remove(&entry.path)
+                    .map_err(|e| format!("{}: 片付けられません: {e}", entry.id()))?;
+            }
+            Ok(Moved::SourceLeft(error)) => eprintln!(
+                "codex-trash: {}: 戻しましたが、ゴミ箱側の一部を消せませんでした: {error}",
+                entry.id()
+            ),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(format!("{}: 元の場所が空いていません", original.display()));
+            }
+            Err(e) => return Err(format!("{}: 戻せません: {e}", original.display())),
+        }
         println!("{}\t{}", entry.id(), original.display());
     }
     Ok(())
@@ -481,9 +686,19 @@ fn restore_command(global: &Path, ids: &[String]) -> Result<()> {
 
 fn empty_command(global: &Path, args: &[String]) -> Result<()> {
     let yes = args.iter().any(|a| a == "--yes");
-    let ids: Vec<String> = args.iter().filter(|a| *a != "--yes").cloned().collect();
+    let all = args.iter().any(|a| a == "--all");
+    let ids: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--yes" && *a != "--all")
+        .cloned()
+        .collect();
+    if all == !ids.is_empty() {
+        return Err(format!(
+            "--allか、消すidのどちらかを指定してください\n{USAGE}"
+        ));
+    }
     let entries = entries(global);
-    let targets: Vec<&Entry> = if ids.is_empty() {
+    let targets: Vec<&Entry> = if all {
         entries.iter().collect()
     } else {
         select(&entries, &ids)?
@@ -494,6 +709,7 @@ fn empty_command(global: &Path, args: &[String]) -> Result<()> {
     }
     for entry in &targets {
         if yes {
+            make_writable(&entry.path);
             remove(&entry.path).map_err(|e| format!("{}: 消せません: {e}", entry.id()))?;
             println!("削除\t{}\t{}", entry.id(), entry.field("original"));
         } else {
@@ -509,6 +725,8 @@ fn empty_command(global: &Path, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     struct TestDirectory(PathBuf);
 
@@ -527,11 +745,12 @@ mod tests {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
+            make_writable(&self.0);
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
-    fn git(dir: &Path, args: &[&str]) {
+    fn git_ok(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -543,12 +762,28 @@ mod tests {
         assert!(status.status.success(), "{status:?}");
     }
 
-    fn put_all(global: &Path, home: &Path, cwd: &Path, paths: &[&str]) -> Result<Vec<PathBuf>> {
-        let plans = paths
-            .iter()
-            .map(|p| plan(global, home, cwd, p))
-            .collect::<Result<Vec<_>>>()?;
-        plans.iter().map(|p| put(p, "test", cwd)).collect()
+    fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git_ok(dir, &["init", "-q", "-b", "main"]);
+        git_ok(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+    }
+
+    fn put_paths(global: &Path, home: &Path, cwd: &Path, paths: &[&str]) -> Result<Vec<PathBuf>> {
+        put_all(global, home, cwd, paths, "test")
+            .map(|moved| moved.into_iter().map(|(entry, _)| entry).collect())
     }
 
     #[test]
@@ -560,7 +795,9 @@ mod tests {
         fs::create_dir_all(work.join("tree/sub")).unwrap();
         fs::write(work.join("tree/sub/a.txt"), "a").unwrap();
 
-        let entry = put_all(&global, &home, &work, &["tree"]).unwrap().remove(0);
+        let entry = put_paths(&global, &home, &work, &["./tree"])
+            .unwrap()
+            .remove(0);
         assert!(!work.join("tree").exists());
         assert!(entry.starts_with(&global));
         assert_eq!(
@@ -584,29 +821,28 @@ mod tests {
     }
 
     #[test]
+    fn restore_never_overwrites_the_original_place() {
+        let dir = TestDirectory::new("restore");
+        let global = dir.0.join("global");
+        let home = dir.0.join("home");
+        fs::write(dir.0.join("f"), "old").unwrap();
+        put_paths(&global, &home, &dir.0, &["f"]).unwrap();
+        fs::write(dir.0.join("f"), "new").unwrap();
+        let id = entries(&global)[0].id();
+        assert!(restore_command(&global, &[id]).is_err());
+        assert_eq!(fs::read_to_string(dir.0.join("f")).unwrap(), "new");
+        assert_eq!(entries(&global).len(), 1);
+    }
+
+    #[test]
     fn inside_a_worktree_goes_to_the_main_checkout_and_is_excluded() {
         let dir = TestDirectory::new("repo");
         let global = dir.0.join("global");
         let home = dir.0.join("home");
         let main = dir.0.join("main");
-        fs::create_dir_all(&main).unwrap();
-        git(&main, &["init", "-q", "-b", "main"]);
-        git(
-            &main,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        );
+        init_repo(&main);
         let worktree = dir.0.join("wt");
-        git(
+        git_ok(
             &main,
             &[
                 "worktree",
@@ -619,7 +855,7 @@ mod tests {
         );
         fs::write(worktree.join("junk.txt"), "x").unwrap();
 
-        let entry = put_all(&global, &home, &worktree, &["junk.txt"])
+        let entry = put_paths(&global, &home, &worktree, &["junk.txt"])
             .unwrap()
             .remove(0);
         assert!(entry.starts_with(main.join(REPO_TRASH)));
@@ -628,37 +864,99 @@ mod tests {
         assert_eq!(exclude.matches("/.codex-trash/").count(), 1);
         // 2回目でexcludeを重ねて書かない。
         fs::write(worktree.join("junk2.txt"), "y").unwrap();
-        put_all(&global, &home, &worktree, &["junk2.txt"]).unwrap();
+        put_paths(&global, &home, &worktree, &["junk2.txt"]).unwrap();
         let exclude = fs::read_to_string(main.join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.matches("/.codex-trash/").count(), 1);
         // 共通の場所から見つけられる。
         assert_eq!(entries(&global).len(), 2);
 
-        // worktree・.git・ゴミ箱自体は拒否する。
-        for refused in [".", "../main/.git", "../main/.codex-trash", ".git"] {
+        // worktree・gitの管理情報・ゴミ箱自体、それらを含むdirectoryは拒否する。
+        for refused in [
+            ".",
+            ".git",
+            "../main/.git",
+            "../main/.git/objects",
+            "../main/.git/index",
+            "../main/.codex-trash",
+            "..",
+        ] {
             assert!(
-                put_all(&global, &home, &worktree, &[refused]).is_err(),
+                put_paths(&global, &home, &worktree, &[refused]).is_err(),
                 "{refused}"
             );
         }
+        assert!(put_paths(&global, &home, &main.join(".git"), &["objects"]).is_err());
+        assert!(put_paths(&global, &home, &main.join(".git/refs"), &["heads"]).is_err());
+        // linked worktreeを持つrepository・worktreeを含むdirectory。
+        assert!(put_paths(&global, &home, &dir.0, &["main"]).is_err());
+        assert!(put_paths(&global, &home, &dir.0, &["wt"]).is_err());
     }
 
     #[test]
-    fn refuses_home_and_missing_paths_without_moving_anything() {
+    fn refuses_submodules_bare_repositories_and_parent_components() {
+        let dir = TestDirectory::new("git-kinds");
+        let global = dir.0.join("global");
+        let home = dir.0.join("home");
+        let outer = dir.0.join("outer");
+        init_repo(&outer);
+        // submoduleのcheckoutと同じく、`.git`がfileのdirectory。
+        fs::create_dir_all(outer.join("sub")).unwrap();
+        fs::write(outer.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        assert!(put_paths(&global, &home, &outer, &["sub"]).is_err());
+        assert!(put_paths(&global, &home, &outer.join("sub"), &[".git"]).is_err());
+
+        let bare = dir.0.join("repo.git");
+        git_ok(&dir.0, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        assert!(put_paths(&global, &home, &dir.0, &["repo.git"]).is_err());
+        assert!(put_paths(&global, &home, &bare, &["objects"]).is_err());
+
+        fs::create_dir_all(dir.0.join("a")).unwrap();
+        fs::write(dir.0.join("x"), "x").unwrap();
+        assert!(put_paths(&global, &home, &dir.0.join("a"), &["../x"]).is_err());
+        assert!(dir.0.join("x").exists());
+
+        // linked worktreeの無い、使い捨てのrepositoryは丸ごと退避できる。
+        let scratch = dir.0.join("scratch");
+        init_repo(&scratch);
+        put_paths(&global, &home, &dir.0, &["scratch"]).unwrap();
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn docker_builds_without_ignore_use_the_global_trash() {
+        let dir = TestDirectory::new("docker");
+        let global = dir.0.join("global");
+        let home = dir.0.join("home");
+        let main = dir.0.join("main");
+        init_repo(&main);
+        fs::write(main.join("Dockerfile"), "FROM scratch\n").unwrap();
+        fs::write(main.join("a"), "a").unwrap();
+        let entry = put_paths(&global, &home, &main, &["a"]).unwrap().remove(0);
+        assert!(entry.starts_with(&global));
+        fs::write(main.join(".dockerignore"), "target\n.codex-trash/\n").unwrap();
+        fs::write(main.join("b"), "b").unwrap();
+        let entry = put_paths(&global, &home, &main, &["b"]).unwrap().remove(0);
+        assert!(entry.starts_with(main.join(REPO_TRASH)));
+    }
+
+    #[test]
+    fn refuses_home_overlaps_and_missing_paths_without_moving_anything() {
         let dir = TestDirectory::new("refuse");
         let global = dir.0.join("global");
         let home = dir.0.join("home");
-        fs::create_dir_all(home.join("keep")).unwrap();
+        fs::create_dir_all(home.join("keep/inner")).unwrap();
         // 1件でも拒否なら、ほかも動かさない。
-        assert!(put_all(&global, &home, &home, &["keep", "missing"]).is_err());
-        assert!(home.join("keep").exists());
-        assert!(put_all(&global, &home, &home, &["."]).is_err());
-        assert!(put_all(&global, &home, &home, &[".."]).is_err());
-        assert!(put_all(&global, &home, &dir.0, &["global"]).is_err());
+        assert!(put_paths(&global, &home, &home, &["keep", "missing"]).is_err());
+        assert!(put_paths(&global, &home, &home, &["keep", "keep/inner"]).is_err());
+        assert!(put_paths(&global, &home, &home, &["keep", "keep"]).is_err());
+        assert!(home.join("keep/inner").exists());
+        assert!(put_paths(&global, &home, &home, &["."]).is_err());
+        assert!(put_paths(&global, &home, &dir.0, &["home"]).is_err());
+        assert!(put_paths(&global, &home, &dir.0, &["global"]).is_err());
     }
 
     #[test]
-    fn empty_needs_yes_and_removes_only_selected_entries() {
+    fn empty_needs_all_or_ids_and_yes() {
         let dir = TestDirectory::new("empty");
         let global = dir.0.join("global");
         let home = dir.0.join("home");
@@ -666,33 +964,62 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         fs::write(work.join("a"), "a").unwrap();
         fs::write(work.join("b"), "b").unwrap();
-        put_all(&global, &home, &work, &["a", "b"]).unwrap();
+        put_paths(&global, &home, &work, &["a", "b"]).unwrap();
         let ids: Vec<String> = entries(&global).iter().map(Entry::id).collect();
         assert_eq!(ids.len(), 2);
 
-        empty_command(&global, &[]).unwrap();
+        assert!(empty_command(&global, &["--yes".into()]).is_err());
+        assert!(empty_command(&global, &["--all".into(), ids[0].clone()]).is_err());
+        empty_command(&global, &["--all".into()]).unwrap();
         assert_eq!(entries(&global).len(), 2);
         empty_command(&global, &["--yes".into(), ids[0].clone()]).unwrap();
         let left: Vec<String> = entries(&global).iter().map(Entry::id).collect();
         assert_eq!(left, vec![ids[1].clone()]);
         assert!(empty_command(&global, &["--yes".into(), "nope".into()]).is_err());
-        empty_command(&global, &["--yes".into()]).unwrap();
+        empty_command(&global, &["--yes".into(), "--all".into()]).unwrap();
         assert!(entries(&global).is_empty());
     }
 
     #[test]
-    fn copy_tree_keeps_symlinks_as_links() {
+    fn copy_new_keeps_symlinks_and_never_overwrites() {
         let dir = TestDirectory::new("copy");
         let from = dir.0.join("from");
         fs::create_dir_all(from.join("d")).unwrap();
         fs::write(from.join("d/f"), "f").unwrap();
         std::os::unix::fs::symlink("/nonexistent-target", from.join("link")).unwrap();
         let to = dir.0.join("to");
-        copy_tree(&from, &to).unwrap();
+        copy_new(&from, &to).unwrap();
         assert_eq!(fs::read_to_string(to.join("d/f")).unwrap(), "f");
         assert_eq!(
             fs::read_link(to.join("link")).unwrap(),
             PathBuf::from("/nonexistent-target")
         );
+        // 既にある先は、上書きも削除もしない。
+        let taken = dir.0.join("taken");
+        fs::write(&taken, "keep").unwrap();
+        assert!(copy_new(&from.join("d/f"), &taken).is_err());
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "keep");
+        assert!(copy_new(&from, &to).is_err());
+        assert_eq!(fs::read_to_string(to.join("d/f")).unwrap(), "f");
+    }
+
+    /// 別のfile systemからの移動で元の一部を消せなくても、複製は失わない。
+    #[cfg(unix)]
+    #[test]
+    fn copy_then_remove_keeps_the_copy_when_the_source_resists_removal() {
+        let dir = TestDirectory::new("partial");
+        let from = dir.0.join("from");
+        fs::create_dir_all(from.join("ro")).unwrap();
+        fs::write(from.join("a"), "a").unwrap();
+        fs::write(from.join("ro/inner"), "inner").unwrap();
+        fs::set_permissions(from.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let to = dir.0.join("to");
+        let moved = copy_then_remove(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(to.join("a")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(to.join("ro/inner")).unwrap(), "inner");
+        // rootで動かすと消せるので、元が残ったときだけSourceLeftを確かめる。
+        if from.exists() {
+            assert!(matches!(moved, Moved::SourceLeft(_)));
+        }
     }
 }

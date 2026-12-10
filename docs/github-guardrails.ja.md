@@ -194,8 +194,8 @@ local main=`origin/main`を検証します（`ff-only`はlocal同期の条件で
 
 `finish`はmerge済み、head commitのmain到達性、対象worktreeがmanaged root内、clean、未pushなし、
 別taskと競合しないことを証明できた場合だけmanaged cleanupを許可します。失敗、timeout、pending、
-dirty、stale、conflict、判定不能時はPR、branch、worktreeを保持します。任意削除はDaikiの確認を得て
-`.codex-trash/<timestamp>/`へ退避する従来の規則に従います。
+dirty、stale、conflict、判定不能時はPR、branch、worktreeを保持します。それ以外のfile・directoryは
+`codex-trash put`で退避し、物理削除はDaikiが行う規則に従います。
 
 ## 適用
 

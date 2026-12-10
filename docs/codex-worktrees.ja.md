@@ -277,8 +277,8 @@ stale、conflict、判定不能の場合はPR・branch・worktreeを保持し、
 
 `codex-delivery`を使う場合は、`finish`が管理root内の対象についてrepository、task、branch、PR、merged状態、
 head commitのmain到達性、clean、未pushなしを厳格に証明できた場合だけmanaged cleanupを許可します。
-これは任意削除の許可ではありません。管理root外や証明できない対象の削除は、Daikiの確認を得て
-従来どおり`.codex-trash/<timestamp>/`へ退避し、直接削除しないでください。deliveryの固定SHA、
+これは任意削除の許可ではありません。管理root外や証明できない対象は直接削除せず、
+`codex-trash put --reason <理由> <path>...`で退避してください（物理削除はDaikiが`codex-trash empty`で行います）。deliveryの固定SHA、
 review、CI、Ruleset、risk確認は[Codex delivery運用ガイド](codex-delivery.ja.md)を正本とします。
 
 ## rollback

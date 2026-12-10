@@ -147,8 +147,9 @@ optional tools: agents may merge with `gh pr merge` after checks pass. Instead o
 move files with `codex-trash put --reason <reason> <path>...` without waiting for confirmation:
 paths inside a repository go to its main checkout's `.codex-trash/` (ignored through
 `info/exclude`), other paths to `$XDG_DATA_HOME/codex-trash/`. `codex-trash list` shows what was
-moved and `codex-trash restore <id>` puts it back. Only the user runs `codex-trash empty --yes`,
-which is the physical deletion.
+moved and `codex-trash restore <id>` puts it back. Only the user runs
+`codex-trash empty --yes (--all | <id>...)`, which is the physical deletion. Git metadata, bare
+repositories, and directories containing worktrees or submodules are refused.
 
 New delivery receipts do not require machine-audit comments on a PR. Codex must not post schema
 JSON, fingerprint chains, digests, or internal round logs to Issues or PRs; only human-readable
