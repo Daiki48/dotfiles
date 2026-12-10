@@ -288,6 +288,7 @@ pub enum Scope {
     /// `:setlocal`と同じ（今のwindow・buffer）。
     Local,
     Buf(Buffer),
+    Win(Window),
 }
 
 impl Scope {
@@ -296,6 +297,7 @@ impl Scope {
             Scope::Default => dict([]),
             Scope::Local => dict([("scope", "local".into())]),
             Scope::Buf(buf) => dict([("buf", buf.into())]),
+            Scope::Win(win) => dict([("win", win.into())]),
         }
     }
 }
@@ -470,6 +472,10 @@ impl Buffer {
         api("nvim_buf_get_var", [self.into(), name.into()])
     }
 
+    pub fn set_var(self, name: &str, value: impl Into<Value>) -> Result<()> {
+        api("nvim_buf_set_var", [self.into(), name.into(), value.into()])
+    }
+
     /// buffer-localなkeymapを設定する。
     pub fn set_keymap(self, mode: &str, lhs: &str, rhs: &str, keymap: &Keymap) -> Result<()> {
         api(
@@ -486,6 +492,25 @@ impl Buffer {
 
     pub fn set_current(self) -> Result<()> {
         api("nvim_set_current_buf", [self.into()])
+    }
+
+    /// extmarkを置く。行・列は0から数え、列はbyteで数える。
+    pub fn set_extmark(self, ns: i64, line: usize, col: usize, opts: Value) -> Result<()> {
+        api::<Value>(
+            "nvim_buf_set_extmark",
+            [self.into(), ns.into(), line.into(), col.into(), opts],
+        )
+        .map(|_| ())
+    }
+
+    /// このbufferだけに効くautocmdを作る。`f`の戻り値は使わない（autocmdは消えない）。
+    pub fn on(self, events: &[&str], f: impl Fn() + 'static) -> Result<()> {
+        let events = Value::List(events.iter().map(|e| Value::from(*e)).collect());
+        let opts = dict([
+            ("buffer", self.into()),
+            ("callback", Function::unit(f).into()),
+        ]);
+        api::<Value>("nvim_create_autocmd", [events, opts]).map(|_| ())
     }
 }
 
@@ -545,6 +570,20 @@ impl Window {
 
     pub fn set_current(self) -> Result<()> {
         api("nvim_set_current_win", [self.into()])
+    }
+
+    /// `buf`を表示するwindowを開く。`config`は`nvim_open_win`の設定。
+    pub fn open(buf: Buffer, enter: bool, config: Value) -> Result<Self> {
+        api("nvim_open_win", [buf.into(), enter.into(), config])
+    }
+
+    pub fn is_valid(self) -> bool {
+        api("nvim_win_is_valid", [self.into()]).unwrap_or(false)
+    }
+
+    /// windowを閉じる。最後のwindowなど、閉じられない場合は`Error`になる。
+    pub fn close(self) -> Result<()> {
+        api("nvim_win_close", [self.into(), true.into()])
     }
 }
 

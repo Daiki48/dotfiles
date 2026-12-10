@@ -99,13 +99,6 @@ return {
     },
 
     {
-      ";sf",
-      function()
-        Snacks.picker.files()
-      end,
-      desc = "files",
-    },
-    {
       ";bf",
       function()
         Snacks.picker.buffers()
