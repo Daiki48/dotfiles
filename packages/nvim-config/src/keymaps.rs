@@ -1,44 +1,14 @@
-use nvim_oxi::Result;
-use nvim_oxi::api::opts::SetKeymapOpts;
+use crate::nvim::{Keymap, Result, set_keymap};
 
 pub fn setup() -> Result<()> {
-    let keymap = nvim_oxi::api::set_keymap;
-    let opts = SetKeymapOpts::builder();
+    let quiet = Keymap::new().noremap().silent();
+    let plain = Keymap::new().noremap();
 
-    keymap(
-        nvim_oxi::api::types::Mode::Normal,
-        "<C-l>",
-        "<cmd>bnext<cr>",
-        &opts.clone().noremap(true).silent(true).build(),
-    )?;
-
-    keymap(
-        nvim_oxi::api::types::Mode::Normal,
-        "<C-h>",
-        "<cmd>bprevious<cr>",
-        &opts.clone().noremap(true).silent(true).build(),
-    )?;
-
-    keymap(
-        nvim_oxi::api::types::Mode::Normal,
-        "<C-q>",
-        "<cmd>bd<cr>",
-        &opts.clone().noremap(true).build(),
-    )?;
-
-    keymap(
-        nvim_oxi::api::types::Mode::Normal,
-        "<C-a>",
-        "<C-v>",
-        &opts.clone().noremap(true).build(),
-    )?;
-
-    keymap(
-        nvim_oxi::api::types::Mode::Visual,
-        "<C-a>",
-        "<C-v>",
-        &opts.clone().noremap(true).build(),
-    )?;
+    set_keymap("n", "<C-l>", "<cmd>bnext<cr>", &quiet)?;
+    set_keymap("n", "<C-h>", "<cmd>bprevious<cr>", &quiet)?;
+    set_keymap("n", "<C-q>", "<cmd>bd<cr>", &plain)?;
+    set_keymap("n", "<C-a>", "<C-v>", &plain)?;
+    set_keymap("v", "<C-a>", "<C-v>", &plain)?;
 
     Ok(())
 }

@@ -4,20 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nvim_oxi::api::opts::{ExecOpts, OptionOpts, SetKeymapOpts};
-use nvim_oxi::api::types::Mode;
-use nvim_oxi::api::{self, Buffer};
-use nvim_oxi::{Error, Result};
+use crate::nvim::{self, Buffer, Error, Keymap, Result, Scope, call_function, set_option};
 
 use super::git::model::{Change, Side, diff_sides};
 
 fn exec(cmd: &str) -> Result<()> {
-    api::exec2(cmd, &ExecOpts::builder().build())?;
-    Ok(())
+    nvim::exec(cmd)
 }
 
 fn fail(message: String) -> Error {
-    Error::Api(api::Error::Other(message))
+    Error::new(message)
 }
 
 /// `git show`の出力を行に分ける。エージェントの操作と競合しないよう`index.lock`を取らない。
@@ -42,33 +38,32 @@ fn git_show(root: &Path, args: &[&str]) -> Result<Vec<String>> {
 
 /// 読み取り専用のbufferを作る。同じ名前のbufferがあれば作り直す。
 fn scratch(name: &str, lines: Vec<String>, filetype: &str) -> Result<Buffer> {
-    let existing = api::call_function::<_, i64>("bufnr", (name,))?;
+    let existing = call_function::<i64>("bufnr", [name.into()])?;
     if existing > 0 {
         exec(&format!("silent! bwipeout! {existing}"))?;
     }
-    let mut buf = api::create_buf(false, true)?;
+    let buf = Buffer::create(false, true)?;
     buf.set_name(name)?;
-    buf.set_lines(.., true, lines)?;
-    let opts = OptionOpts::builder().buffer(buf.clone()).build();
-    api::set_option_value("modifiable", false, &opts)?;
-    api::set_option_value("bufhidden", "wipe", &opts)?;
+    buf.set_lines(lines)?;
+    let opts = Scope::Buf(buf);
+    set_option("modifiable", false, opts)?;
+    set_option("bufhidden", "wipe", opts)?;
     if !filetype.is_empty() {
-        api::set_option_value("filetype", filetype, &opts)?;
+        set_option("filetype", filetype, opts)?;
     }
-    let keymap = SetKeymapOpts::builder()
-        .noremap(true)
-        .silent(true)
-        .nowait(true)
-        .build();
-    buf.set_keymap(Mode::Normal, "q", "<cmd>silent! tabclose<cr>", &keymap)?;
+    let keymap = Keymap::new().noremap().silent().nowait();
+    buf.set_keymap("n", "q", "<cmd>silent! tabclose<cr>", &keymap)?;
     Ok(buf)
 }
 
 /// pathの拡張子などからfiletypeを推定する（比較用bufferにも色を付けるため）。
 fn filetype_of(path: &str) -> String {
-    api::call_function::<_, String>(
+    call_function::<String>(
         "luaeval",
-        ("vim.filetype.match({ filename = _A }) or ''", path),
+        [
+            "vim.filetype.match({ filename = _A }) or ''".into(),
+            path.into(),
+        ],
     )
     .unwrap_or_default()
 }
@@ -78,7 +73,7 @@ fn show_side(root: &Path, side: &Side, path: &str, filetype: &str) -> Result<()>
     match side {
         Side::Empty => {
             let buf = scratch(&format!("harness://なし/{path}"), Vec::new(), filetype)?;
-            api::set_current_buf(&buf)?;
+            buf.set_current()?;
         }
         Side::Rev(rev) => {
             let label = match rev.split_once(':') {
@@ -91,11 +86,13 @@ fn show_side(root: &Path, side: &Side, path: &str, filetype: &str) -> Result<()>
                 git_show(root, &[rev])?,
                 filetype,
             )?;
-            api::set_current_buf(&buf)?;
+            buf.set_current()?;
         }
         Side::File(file) => {
-            let escaped =
-                api::call_function::<_, String>("fnameescape", (file.to_string_lossy().as_ref(),))?;
+            let escaped = call_function::<String>(
+                "fnameescape",
+                [file.to_string_lossy().into_owned().into()],
+            )?;
             exec(&format!("edit {escaped}"))?;
         }
     }
@@ -116,7 +113,7 @@ pub fn show_change(file: &Path, change: &Change) -> Result<()> {
     let root = repo_root(file, &change.path);
     let Some((before, after)) = diff_sides(&root, change) else {
         let escaped =
-            api::call_function::<_, String>("fnameescape", (file.to_string_lossy().as_ref(),))?;
+            call_function::<String>("fnameescape", [file.to_string_lossy().into_owned().into()])?;
         return exec(&format!("tabedit {escaped}"));
     };
     // 先に左側の内容を取り出し、失敗したらtabを作らない。
@@ -137,7 +134,7 @@ pub fn show_change(file: &Path, change: &Change) -> Result<()> {
 pub fn show_text(name: &str, lines: Vec<String>, filetype: &str) -> Result<Buffer> {
     let buf = scratch(name, lines, filetype)?;
     exec("tab split")?;
-    api::set_current_buf(&buf)?;
+    buf.set_current()?;
     Ok(buf)
 }
 
@@ -167,10 +164,10 @@ pub fn show_pair(name: &str, before: Pane, after: Pane) -> Result<()> {
     let left = side(before)?;
     let right = side(after)?;
     exec("tab split")?;
-    api::set_current_buf(&left)?;
+    left.set_current()?;
     exec("diffthis")?;
     exec("rightbelow vsplit")?;
-    api::set_current_buf(&right)?;
+    right.set_current()?;
     exec("diffthis")
 }
 
@@ -183,7 +180,7 @@ pub fn show_commit(cwd: &Path, sha: &str) -> Result<()> {
     let short = &sha[..sha.len().min(7)];
     let buf = scratch(&format!("harness://commit/{short}"), lines, "git")?;
     exec("tab split")?;
-    api::set_current_buf(&buf)?;
+    buf.set_current()?;
     Ok(())
 }
 

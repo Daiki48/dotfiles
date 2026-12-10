@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use crate::nvim::{self, Timer};
+
 use model::{GitLine, GitState, LOG_FIRST, LOG_MORE, LogRequest, Section, Snapshot};
-use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
 use super::ci::now;
 
@@ -47,8 +48,8 @@ type Message = (PathBuf, LogRequest, Result<Snapshot, String>);
 struct Runtime {
     sender: Sender<Message>,
     receiver: Receiver<Message>,
-    wake: AsyncHandle,
-    _timer: TimerHandle,
+    hooks: Hooks,
+    _timer: Timer,
 }
 
 thread_local! {
@@ -65,31 +66,17 @@ pub struct Hooks {
     pub cwd: fn() -> Option<PathBuf>,
 }
 
-pub fn init(hooks: Hooks) -> nvim_oxi::Result<()> {
+pub fn init(hooks: Hooks) -> nvim::Result<()> {
     if RUNTIME.with_borrow(Option::is_some) {
         return Ok(());
     }
     let (sender, receiver) = channel();
-    // libuvのcallbackからはNeovim APIを直接呼ばず、次のevent loopで処理する。
-    let wake = AsyncHandle::new(move || {
-        nvim_oxi::schedule(move |_| {
-            drain(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
-    let timer = TimerHandle::start(Duration::from_secs(1), Duration::from_secs(1), move |_| {
-        nvim_oxi::schedule(move |_| {
-            tick(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
+    let timer = Timer::repeat(Duration::from_secs(1), move || tick(hooks))?;
     RUNTIME.with_borrow_mut(|rt| {
         *rt = Some(Runtime {
             sender,
             receiver,
-            wake,
+            hooks,
             _timer: timer,
         })
     });
@@ -98,8 +85,8 @@ pub fn init(hooks: Hooks) -> nvim_oxi::Result<()> {
 
 /// 取り直す。前回の取得が終わっていなければ何もしない。
 pub fn refresh(cwd: PathBuf) {
-    let Some((sender, wake)) =
-        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.wake.clone())))
+    let Some((sender, hooks)) =
+        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.hooks)))
     else {
         return;
     };
@@ -118,11 +105,13 @@ pub fn refresh(cwd: PathBuf) {
     let Some(request) = start else {
         return;
     };
-    std::thread::spawn(move || {
-        let result = fetch::snapshot(&cwd, request);
-        let _ = sender.send((cwd, request, result));
-        let _ = wake.send();
-    });
+    nvim::spawn(
+        move || {
+            let result = fetch::snapshot(&cwd, request);
+            let _ = sender.send((cwd, request, result));
+        },
+        move || drain(hooks),
+    );
 }
 
 fn drain(hooks: Hooks) {

@@ -1,4 +1,4 @@
-//! PR欄の状態管理。`gh`は別スレッドで実行し、結果をlibuvのAsyncHandleでメインスレッドへ戻す。
+//! PR欄の状態管理。`gh`は別スレッドで実行し、結果を`nvim::spawn`でメインスレッドへ戻す。
 //! 一覧はハーネスが表示されている間だけ60秒ごとにETag付きで取り直し、REST APIの残りが
 //! 少なければ自動更新を止める。詳細は開いたときだけGraphQLで取り、一覧の更新時刻が
 //! 変わっていなければ前回の内容を使う。
@@ -12,8 +12,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use crate::nvim::{self, Timer};
+
 use model::{Detail, DetailView, DiffSource, DiffTarget, FilePair, PrLine, Pull, View};
-use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
 use super::ci::model::{Fetch, poll_due};
 use super::ci::{self, now};
@@ -61,8 +62,8 @@ pub enum Diff {
 struct Runtime {
     sender: Sender<Response>,
     receiver: Receiver<Response>,
-    wake: AsyncHandle,
-    _timer: TimerHandle,
+    hooks: Hooks,
+    _timer: Timer,
 }
 
 thread_local! {
@@ -83,31 +84,17 @@ pub struct Hooks {
     pub error: fn(String),
 }
 
-pub fn init(hooks: Hooks) -> nvim_oxi::Result<()> {
+pub fn init(hooks: Hooks) -> nvim::Result<()> {
     if RUNTIME.with_borrow(Option::is_some) {
         return Ok(());
     }
     let (sender, receiver) = channel();
-    // libuvのcallbackからはNeovim APIを直接呼ばず、次のevent loopで処理する。
-    let wake = AsyncHandle::new(move || {
-        nvim_oxi::schedule(move |_| {
-            drain(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
-    let timer = TimerHandle::start(Duration::from_secs(1), Duration::from_secs(1), move |_| {
-        nvim_oxi::schedule(move |_| {
-            tick(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
+    let timer = Timer::repeat(Duration::from_secs(1), move || tick(hooks))?;
     RUNTIME.with_borrow_mut(|rt| {
         *rt = Some(Runtime {
             sender,
             receiver,
-            wake,
+            hooks,
             _timer: timer,
         })
     });
@@ -118,15 +105,17 @@ fn spawn<F>(work: F)
 where
     F: FnOnce() -> Response + Send + 'static,
 {
-    let Some((sender, wake)) =
-        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.wake.clone())))
+    let Some((sender, hooks)) =
+        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.hooks)))
     else {
         return;
     };
-    std::thread::spawn(move || {
-        let _ = sender.send(work());
-        let _ = wake.send();
-    });
+    nvim::spawn(
+        move || {
+            let _ = sender.send(work());
+        },
+        move || drain(hooks),
+    );
 }
 
 /// 一覧を取り直す。前回の取得が終わっていなければ何もしない。

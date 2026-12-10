@@ -17,16 +17,16 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::nvim::{
+    self, Buffer, Keymap, Result, Scope, Window, call_function, dict, echo, echo_err, get_option,
+    set_option,
+};
 use agents::{AGENTS, LineAction, Session, SessionState};
 use ci::model::CiLine;
 use discussions::model::DiscussionLine;
 use git::model::GitLine;
 use issues::model::IssueLine;
 use notifications::model::{NotificationLine, Target};
-use nvim_oxi::api::opts::{CreateCommandOpts, ExecOpts, OptionOpts, SetKeymapOpts};
-use nvim_oxi::api::types::Mode;
-use nvim_oxi::api::{self, Buffer, Window};
-use nvim_oxi::{Array, Result};
 use prs::model::PrLine;
 
 const BUFFER_NAME: &str = "harness://agents";
@@ -147,27 +147,27 @@ const PR_HOOKS: prs::Hooks = prs::Hooks {
     redraw: || report(render()),
     open_detail: |view| report(open_pr(view)),
     open_diff: |number, diff| report(open_pr_diff(number, diff)),
-    error: |err| api::err_writeln(&format!("Harness: {err}")),
+    error: |err| echo_err(&format!("Harness: {err}")),
 };
 
 const ISSUE_HOOKS: issues::Hooks = issues::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
     open_detail: |number, lines| report(open_issue(number, lines)),
-    error: |err| api::err_writeln(&format!("Harness: {err}")),
+    error: |err| echo_err(&format!("Harness: {err}")),
 };
 
 const DISCUSSION_HOOKS: discussions::Hooks = discussions::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
     open_detail: |number, lines| report(open_discussion(number, lines)),
-    error: |err| api::err_writeln(&format!("Harness: {err}")),
+    error: |err| echo_err(&format!("Harness: {err}")),
 };
 
 const NOTIFICATION_HOOKS: notifications::Hooks = notifications::Hooks {
     visible: harness_visible,
     redraw: || report(render()),
-    error: |err| api::err_writeln(&format!("Harness: {err}")),
+    error: |err| echo_err(&format!("Harness: {err}")),
 };
 
 const COMMENT_HOOKS: comment::Hooks = comment::Hooks {
@@ -205,14 +205,13 @@ thread_local! {
 }
 
 pub fn setup() -> Result<()> {
-    let command_opts = CreateCommandOpts::builder()
-        .desc("エージェント用ハーネスを開く")
-        .build();
-    api::create_user_command("Harness", |_| open(), &command_opts)?;
+    nvim::create_user_command(
+        "Harness",
+        dict([("desc", "エージェント用ハーネスを開く".into())]),
+        |_| open(),
+    )?;
 
-    // Neovim 0.12で`nvim_create_autocmd`の引数構造体に`buf`が追加され、nvim-oxi 0.6の
-    // `CreateAutocmdOpts`と配置が一致しない（呼ぶとNeovimが異常終了する）。そのため
-    // autocmdはVimscriptで登録し、モジュールが公開する`harness_refresh`を呼ぶ。
+    // autocmdはモジュールが公開する`harness_refresh`を呼ぶ。
     // buffer名やjob状態が確定してから描画するため、`vim.schedule`で次のevent loopへ回す。
     exec(
         "augroup Harness\n\
@@ -231,19 +230,13 @@ pub fn post_comment(buf: i64) {
 }
 
 /// 詳細tabの`c`で、そのPR・Issueへのコメントを書くbufferを開く。
-fn map_comment(buf: &mut Buffer, kind: comment::Kind, number: u64) -> Result<()> {
-    let opts = SetKeymapOpts::builder()
-        .noremap(true)
-        .silent(true)
-        .nowait(true)
-        .callback(move |()| {
-            if let Ok(dir) = cwd() {
-                report(comment::open(kind, number, dir));
-            }
-        })
-        .build();
-    buf.set_keymap(Mode::Normal, "c", "", &opts)?;
-    Ok(())
+fn map_comment(buf: Buffer, kind: comment::Kind, number: u64) -> Result<()> {
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        if let Ok(dir) = cwd() {
+            report(comment::open(kind, number, dir));
+        }
+    });
+    buf.set_keymap("n", "c", "", &keymap)
 }
 
 /// autocmdから呼ばれる再描画。ハーネスが未作成なら何もしない。
@@ -254,34 +247,25 @@ pub fn refresh() {
 /// 失敗をメッセージとして表示し、autocmdやkeymapからの呼び出しを止めない。
 fn report(result: Result<()>) {
     if let Err(err) = result {
-        api::err_writeln(&format!("Harness: {err}"));
+        echo_err(&format!("Harness: {err}"));
     }
 }
 
 fn exec(cmd: &str) -> Result<()> {
-    api::exec2(cmd, &ExecOpts::builder().build())?;
-    Ok(())
+    nvim::exec(cmd)
 }
 
 fn harness_buffer() -> Option<Buffer> {
-    STATE.with_borrow(|state| {
-        state
-            .as_ref()
-            .map(|s| s.buf.clone())
-            .filter(Buffer::is_valid)
-    })
+    STATE.with_borrow(|state| state.as_ref().map(|s| s.buf).filter(|buf| buf.is_valid()))
 }
 
 fn cwd() -> Result<PathBuf> {
-    Ok(PathBuf::from(api::call_function::<_, String>(
-        "getcwd",
-        Array::new(),
-    )?))
+    Ok(PathBuf::from(call_function::<String>("getcwd", [])?))
 }
 
 fn harness_visible() -> bool {
     harness_buffer().is_some_and(|buf| {
-        api::call_function::<_, i64>("bufwinid", (buf.handle(),)).is_ok_and(|win| win != -1)
+        call_function::<i64>("bufwinid", [buf.into()]).is_ok_and(|win| win != -1)
     })
 }
 
@@ -290,7 +274,7 @@ fn open() -> Result<()> {
         Some(buf) => buf,
         None => create_buffer()?,
     };
-    api::set_current_buf(&buf)?;
+    buf.set_current()?;
     exec("setlocal nonumber norelativenumber signcolumn=no cursorline nowrap")?;
     exec(CI_SYNTAX)?;
     ci::init(HOOKS)?;
@@ -324,37 +308,36 @@ fn refresh_all() -> Result<()> {
 }
 
 fn create_buffer() -> Result<Buffer> {
-    let mut buf = api::create_buf(false, true)?;
+    let buf = Buffer::create(false, true)?;
     buf.set_name(BUFFER_NAME)?;
-    let opts = OptionOpts::builder().buffer(buf.clone()).build();
-    api::set_option_value("bufhidden", "hide", &opts)?;
-    api::set_option_value("swapfile", false, &opts)?;
-    api::set_option_value("modifiable", false, &opts)?;
-    api::set_option_value("filetype", "harness", &opts)?;
+    let opts = Scope::Buf(buf);
+    set_option("bufhidden", "hide", opts)?;
+    set_option("swapfile", false, opts)?;
+    set_option("modifiable", false, opts)?;
+    set_option("filetype", "harness", opts)?;
 
     let keymap_opts = |callback: fn() -> Result<()>| {
-        SetKeymapOpts::builder()
-            .noremap(true)
-            .silent(true)
-            .nowait(true)
-            .callback(move |()| report(callback()))
-            .build()
+        Keymap::new()
+            .noremap()
+            .silent()
+            .nowait()
+            .callback(move || report(callback()))
     };
-    buf.set_keymap(Mode::Normal, "<CR>", "", &keymap_opts(activate))?;
-    buf.set_keymap(Mode::Normal, "l", "", &keymap_opts(expand))?;
-    buf.set_keymap(Mode::Normal, "h", "", &keymap_opts(collapse))?;
-    buf.set_keymap(Mode::Normal, "o", "", &keymap_opts(open_full_log))?;
-    buf.set_keymap(Mode::Normal, "e", "", &keymap_opts(edit_file))?;
-    buf.set_keymap(Mode::Normal, "m", "", &keymap_opts(toggle_target))?;
-    buf.set_keymap(Mode::Normal, "x", "", &keymap_opts(mark_read))?;
-    buf.set_keymap(Mode::Normal, "a", "", &keymap_opts(toggle_all_sessions))?;
-    buf.set_keymap(Mode::Normal, "n", "", &keymap_opts(start_new))?;
-    buf.set_keymap(Mode::Normal, "r", "", &keymap_opts(refresh_all))?;
-    buf.set_keymap(Mode::Normal, "q", "", &keymap_opts(close))?;
+    buf.set_keymap("n", "<CR>", "", &keymap_opts(activate))?;
+    buf.set_keymap("n", "l", "", &keymap_opts(expand))?;
+    buf.set_keymap("n", "h", "", &keymap_opts(collapse))?;
+    buf.set_keymap("n", "o", "", &keymap_opts(open_full_log))?;
+    buf.set_keymap("n", "e", "", &keymap_opts(edit_file))?;
+    buf.set_keymap("n", "m", "", &keymap_opts(toggle_target))?;
+    buf.set_keymap("n", "x", "", &keymap_opts(mark_read))?;
+    buf.set_keymap("n", "a", "", &keymap_opts(toggle_all_sessions))?;
+    buf.set_keymap("n", "n", "", &keymap_opts(start_new))?;
+    buf.set_keymap("n", "r", "", &keymap_opts(refresh_all))?;
+    buf.set_keymap("n", "q", "", &keymap_opts(close))?;
 
     STATE.with_borrow_mut(|state| {
         *state = Some(State {
-            buf: buf.clone(),
+            buf,
             actions: Vec::new(),
         })
     });
@@ -364,46 +347,43 @@ fn create_buffer() -> Result<Buffer> {
 /// 開いているbufferからエージェントのターミナルを集める。
 fn sessions() -> Result<Vec<Session>> {
     let mut found = Vec::new();
-    for buf in api::list_bufs() {
-        let opts = OptionOpts::builder().buffer(buf.clone()).build();
-        if api::get_option_value::<String>("buftype", &opts)? != "terminal" {
+    for buf in Buffer::list() {
+        if get_option::<String>("buftype", Scope::Buf(buf))? != "terminal" {
             continue;
         }
-        let name = buf.get_name()?;
-        let Some(agent) =
-            agents::terminal_command(&name.to_string_lossy()).and_then(agents::agent_index)
-        else {
+        let name = buf.name()?;
+        let Some(agent) = agents::terminal_command(&name).and_then(agents::agent_index) else {
             continue;
         };
         found.push(Session {
             agent,
             buf: buf.handle(),
-            state: job_state(&buf),
+            state: job_state(buf),
         });
     }
     Ok(found)
 }
 
-fn job_state(buf: &Buffer) -> SessionState {
-    let Ok(job) = buf.get_var::<i64>("terminal_job_id") else {
+fn job_state(buf: Buffer) -> SessionState {
+    let Ok(job) = buf.var::<i64>("terminal_job_id") else {
         return SessionState::Exited;
     };
     // jobwait()はtimeout 0で実行中のjobに-1を返す。
-    match api::call_function::<_, Vec<i64>>("jobwait", (Array::from_iter([job]), 0)) {
+    match call_function::<Vec<i64>>("jobwait", [vec![job].into(), 0.into()]) {
         Ok(status) if status.first() == Some(&-1) => SessionState::Running,
         _ => SessionState::Exited,
     }
 }
 
 fn render() -> Result<()> {
-    let Some(mut buf) = harness_buffer() else {
+    let Some(buf) = harness_buffer() else {
         return Ok(());
     };
-    let cwd = api::call_function::<_, String>("getcwd", Array::new())?;
-    let cwd = api::call_function::<_, String>("fnamemodify", (cwd, ":~"))?;
+    let cwd = call_function::<String>("getcwd", [])?;
+    let cwd = call_function::<String>("fnamemodify", [cwd.into(), ":~".into()])?;
 
     // 欄の境目が一目で分かるよう、各欄の見出しの上に罫線を引く。
-    let rule = "─".repeat(rule_width(&buf));
+    let rule = "─".repeat(rule_width(buf));
     let mut lines = vec![format!("Harness  {cwd}")];
     let mut actions: Vec<Option<Action>> = vec![None];
     let separate = |lines: &mut Vec<String>, actions: &mut Vec<Option<Action>>| {
@@ -510,10 +490,10 @@ fn render() -> Result<()> {
     lines.push(HELP.to_string());
     actions.push(None);
 
-    let opts = OptionOpts::builder().buffer(buf.clone()).build();
-    api::set_option_value("modifiable", true, &opts)?;
-    let written = buf.set_lines(.., true, lines);
-    api::set_option_value("modifiable", false, &opts)?;
+    let opts = Scope::Buf(buf);
+    set_option("modifiable", true, opts)?;
+    let written = buf.set_lines(lines);
+    set_option("modifiable", false, opts)?;
     written?;
 
     STATE.with_borrow_mut(|state| {
@@ -525,13 +505,13 @@ fn render() -> Result<()> {
 }
 
 /// 罫線の長さ。ハーネスを表示しているwindowの幅に合わせ、非表示なら既定値を使う。
-fn rule_width(buf: &Buffer) -> usize {
+fn rule_width(buf: Buffer) -> usize {
     const DEFAULT: usize = 60;
-    let win = api::call_function::<_, i64>("bufwinid", (buf.handle(),)).unwrap_or(-1);
+    let win = call_function::<i64>("bufwinid", [buf.into()]).unwrap_or(-1);
     if win == -1 {
         return DEFAULT;
     }
-    api::call_function::<_, i64>("winwidth", (win,))
+    call_function::<i64>("winwidth", [win.into()])
         .ok()
         .and_then(|width| usize::try_from(width).ok())
         .filter(|width| *width > 0)
@@ -540,9 +520,10 @@ fn rule_width(buf: &Buffer) -> usize {
 
 /// terminal jobのpidからbuffer番号への対応。
 fn terminal_jobs() -> Vec<(u32, i32)> {
-    api::list_bufs()
+    Buffer::list()
+        .into_iter()
         .filter_map(|buf| {
-            let pid = buf.get_var::<i64>("terminal_job_pid").ok()?;
+            let pid = buf.var::<i64>("terminal_job_pid").ok()?;
             Some((u32::try_from(pid).ok()?, buf.handle()))
         })
         .collect()
@@ -595,57 +576,47 @@ fn toggle_all_sessions() -> Result<()> {
 fn resume(command: &[String], dir: &std::path::Path) -> Result<()> {
     exec("rightbelow vsplit")?;
     exec("enew")?;
-    let opts = nvim_oxi::Dictionary::from_iter([
-        ("term", nvim_oxi::Object::from(true)),
-        (
-            "cwd",
-            nvim_oxi::Object::from(dir.to_string_lossy().as_ref()),
-        ),
+    let opts = dict([
+        ("term", true.into()),
+        ("cwd", dir.to_string_lossy().into_owned().into()),
     ]);
-    let command = Array::from_iter(command.iter().map(String::as_str));
-    api::call_function::<_, i64>("jobstart", (command, opts))?;
+    call_function::<i64>("jobstart", [command.to_vec().into(), opts])?;
     exec("startinsert")
 }
 
 fn winbar_visible() -> bool {
-    api::get_current_tabpage()
-        .list_wins()
-        .is_ok_and(|mut wins| wins.any(|w| w.get_var::<i64>("harness_winbar").is_ok()))
+    Window::list_in_tab().is_ok_and(|wins| {
+        wins.into_iter()
+            .any(|w| w.var::<i64>("harness_winbar").is_ok())
+    })
 }
 
 /// bufferがエージェントのterminalなら、そのエージェント名を返す。
-fn terminal_agent(buf: &Buffer) -> Option<&'static str> {
-    let opts = OptionOpts::builder().buffer(buf.clone()).build();
-    if api::get_option_value::<String>("buftype", &opts).ok()? != "terminal" {
+fn terminal_agent(buf: Buffer) -> Option<&'static str> {
+    if get_option::<String>("buftype", Scope::Buf(buf)).ok()? != "terminal" {
         return None;
     }
-    let name = buf.get_name().ok()?;
-    let agent = agents::terminal_command(&name.to_string_lossy()).and_then(agents::agent_index)?;
+    let name = buf.name().ok()?;
+    let agent = agents::terminal_command(&name).and_then(agents::agent_index)?;
     Some(AGENTS[agent].name)
 }
 
 /// 今のwindowがエージェントのterminalならwinbarを付け、そうでなければ外す。
 pub fn winbar_attach() {
-    let mut win = api::get_current_win();
-    let Ok(buf) = win.get_buf() else {
+    let win = Window::current();
+    let Ok(buf) = win.buf() else {
         return;
     };
-    if terminal_agent(&buf).is_some() {
+    if terminal_agent(buf).is_some() {
         let _ = win.set_var("harness_winbar", 1);
-        let opts = OptionOpts::builder()
-            .scope(nvim_oxi::api::opts::OptionScope::Local)
-            .build();
-        report(api::set_option_value("winbar", WINBAR, &opts).map_err(Into::into));
+        report(set_option("winbar", WINBAR, Scope::Local));
         report(sessions::init(SESSION_HOOKS));
         if let Ok(dir) = cwd() {
             sessions::refresh(dir);
         }
-    } else if win.get_var::<i64>("harness_winbar").is_ok() {
+    } else if win.var::<i64>("harness_winbar").is_ok() {
         let _ = win.del_var("harness_winbar");
-        let opts = OptionOpts::builder()
-            .scope(nvim_oxi::api::opts::OptionScope::Local)
-            .build();
-        report(api::set_option_value("winbar", "", &opts).map_err(Into::into));
+        report(set_option("winbar", "", Scope::Local));
     }
 }
 
@@ -653,12 +624,12 @@ pub fn winbar_attach() {
 /// `%{}`はwinbarを持つwindowを現在のwindowとして評価されるため、現在のbufferを見る
 /// （`g:statusline_winid`は`%!`形式のときだけ設定される）。
 pub fn winbar() -> String {
-    let buf = api::get_current_buf();
-    let Some(agent) = terminal_agent(&buf) else {
+    let buf = Buffer::current();
+    let Some(agent) = terminal_agent(buf) else {
         return String::new();
     };
     let row = buf
-        .get_var::<i64>("terminal_job_pid")
+        .var::<i64>("terminal_job_pid")
         .ok()
         .and_then(|pid| u32::try_from(pid).ok())
         .and_then(sessions::row_for_job);
@@ -666,7 +637,7 @@ pub fn winbar() -> String {
 }
 
 fn action_under_cursor() -> Result<Option<Action>> {
-    let (line, _) = api::get_current_win().get_cursor()?;
+    let (line, _) = Window::current().cursor()?;
     Ok(STATE.with_borrow(|state| {
         state
             .as_ref()
@@ -729,7 +700,7 @@ fn activate() -> Result<()> {
             ..
         }) => resume(&command, &dir),
         Some(Action::Session { .. }) => {
-            api::out_write("Harness: Neovimの外で起動中か、再開できないセッションです\n");
+            echo("Harness: Neovimの外で起動中か、再開できないセッションです");
             Ok(())
         }
         _ => Ok(()),
@@ -749,7 +720,7 @@ fn edit_file() -> Result<()> {
 /// ファイルをハーネスの右側に開く。
 fn open_file(path: &std::path::Path) -> Result<()> {
     let escaped =
-        api::call_function::<_, String>("fnameescape", (path.to_string_lossy().as_ref(),))?;
+        call_function::<String>("fnameescape", [path.to_string_lossy().into_owned().into()])?;
     exec("rightbelow vsplit")?;
     exec(&format!("edit {escaped}"))
 }
@@ -840,7 +811,7 @@ fn move_cursor_where(found: impl Fn(&Action) -> bool) -> Result<()> {
         })
     });
     if let Some(row) = row {
-        api::get_current_win().set_cursor(row + 1, 0)?;
+        Window::current().set_cursor(row + 1, 0)?;
     }
     Ok(())
 }
@@ -857,7 +828,7 @@ fn open_full_log() -> Result<()> {
     match ci::full_log(job, step) {
         Some((lines, offset)) => open_log(job, lines, offset),
         None => {
-            api::out_write("Harness: ログを取得中です（実行中のjobは完了後に取得できます）\n");
+            echo("Harness: ログを取得中です（実行中のjobは完了後に取得できます）");
             render()
         }
     }
@@ -875,28 +846,23 @@ fn show_pr(number: u64) -> Result<()> {
 /// `<CR>`でdiffを作り始める。
 fn open_pr(view: prs::model::DetailView) -> Result<()> {
     let number = view.source.number;
-    let mut buf = diff::show_text(
+    let buf = diff::show_text(
         &format!("harness://pr/{number}"),
         view.lines.clone(),
         "markdown",
     )?;
-    let opts = SetKeymapOpts::builder()
-        .noremap(true)
-        .silent(true)
-        .nowait(true)
-        .callback(move |()| {
-            let Ok((line, _)) = api::get_current_win().get_cursor() else {
-                return;
-            };
-            let Some(target) = view.target_at(line.saturating_sub(1)) else {
-                return;
-            };
-            api::out_write(format!("Harness: PR #{number} のdiffを作成中…\n"));
-            prs::request_diff(view.source.clone(), target.clone());
-        })
-        .build();
-    buf.set_keymap(Mode::Normal, "<CR>", "", &opts)?;
-    map_comment(&mut buf, comment::Kind::Pr, number)
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        let Ok((line, _)) = Window::current().cursor() else {
+            return;
+        };
+        let Some(target) = view.target_at(line.saturating_sub(1)) else {
+            return;
+        };
+        echo(&format!("Harness: PR #{number} のdiffを作成中…"));
+        prs::request_diff(view.source.clone(), target.clone());
+    });
+    buf.set_keymap("n", "<CR>", "", &keymap)?;
+    map_comment(buf, comment::Kind::Pr, number)
 }
 
 /// Issueの詳細を開く。未取得なら取得を始め、届いたら`open_issue`で開く。
@@ -909,8 +875,8 @@ fn show_issue(number: u64) -> Result<()> {
 
 /// Issueの詳細をmarkdownとして新しいtabに開く。
 fn open_issue(number: u64, lines: Vec<String>) -> Result<()> {
-    let mut buf = diff::show_text(&format!("harness://issue/{number}"), lines, "markdown")?;
-    map_comment(&mut buf, comment::Kind::Issue, number)
+    let buf = diff::show_text(&format!("harness://issue/{number}"), lines, "markdown")?;
+    map_comment(buf, comment::Kind::Issue, number)
 }
 
 /// 取得したPRのdiffを新しいtabに開く。
@@ -938,25 +904,25 @@ fn open_pr_diff(number: u64, diff: prs::Diff) -> Result<()> {
 /// ログ全文を読み取り専用bufferで右側に開き、stepの先頭へ移動する。
 fn open_log(job: u64, lines: Vec<String>, offset: usize) -> Result<()> {
     let name = format!("harness://log/{job}");
-    let existing = api::call_function::<_, i64>("bufnr", (name.as_str(),))?;
-    let mut buf = if existing > 0 {
+    let existing = call_function::<i64>("bufnr", [name.as_str().into()])?;
+    let buf = if existing > 0 {
         Buffer::from(existing as i32)
     } else {
-        let mut buf = api::create_buf(false, true)?;
+        let buf = Buffer::create(false, true)?;
         buf.set_name(&name)?;
         buf
     };
-    let opts = OptionOpts::builder().buffer(buf.clone()).build();
-    api::set_option_value("modifiable", true, &opts)?;
-    let written = buf.set_lines(.., true, lines);
-    api::set_option_value("modifiable", false, &opts)?;
+    let opts = Scope::Buf(buf);
+    set_option("modifiable", true, opts)?;
+    let written = buf.set_lines(lines);
+    set_option("modifiable", false, opts)?;
     written?;
-    api::set_option_value("bufhidden", "wipe", &opts)?;
+    set_option("bufhidden", "wipe", opts)?;
 
     exec("rightbelow vsplit")?;
-    api::set_current_buf(&buf)?;
+    buf.set_current()?;
     exec("setlocal nowrap")?;
-    api::get_current_win().set_cursor(offset + 1, 0)?;
+    Window::current().set_cursor(offset + 1, 0)?;
     exec("normal! zt")
 }
 
@@ -976,8 +942,8 @@ fn open_discussion(number: u64, lines: Vec<String>) -> Result<()> {
 fn open_notification(line: &NotificationLine) -> Result<()> {
     let here = notifications::repository();
     if line.repository.is_some() && line.repository != here {
-        api::out_write(
-            "Harness: このリポジトリ以外の通知です。そのリポジトリでハーネスを開くと詳細を読めます\n",
+        echo(
+            "Harness: このリポジトリ以外の通知です。そのリポジトリでハーネスを開くと詳細を読めます",
         );
         return Ok(());
     }
@@ -985,7 +951,7 @@ fn open_notification(line: &NotificationLine) -> Result<()> {
         Some(Target::Pr(number)) => show_pr(number),
         Some(Target::Issue(number)) => show_issue(number),
         None => {
-            api::out_write("Harness: この種類の通知は詳細を開けません\n");
+            echo("Harness: この種類の通知は詳細を開けません");
             Ok(())
         }
     }
@@ -1034,14 +1000,14 @@ fn focus_buffer(buf: Buffer) -> Result<()> {
     if !buf.is_valid() {
         return render();
     }
-    let shown: Option<Window> = api::get_current_tabpage()
-        .list_wins()?
-        .find(|win| win.get_buf().is_ok_and(|b| b == buf));
+    let shown: Option<Window> = Window::list_in_tab()?
+        .into_iter()
+        .find(|win| win.buf().is_ok_and(|b| b == buf));
     match shown {
-        Some(win) => api::set_current_win(&win)?,
+        Some(win) => win.set_current()?,
         None => {
             exec("rightbelow vsplit")?;
-            api::set_current_buf(&buf)?;
+            buf.set_current()?;
         }
     }
     Ok(())
@@ -1049,10 +1015,10 @@ fn focus_buffer(buf: Buffer) -> Result<()> {
 
 /// splitならwindowを閉じ、単独windowなら直前のbufferへ戻る。
 fn close() -> Result<()> {
-    if api::get_current_tabpage().list_wins()?.count() > 1 {
+    if Window::list_in_tab()?.len() > 1 {
         return exec("close");
     }
-    let alternate = api::call_function::<_, i64>("bufnr", ("#",))?;
+    let alternate = call_function::<i64>("bufnr", ["#".into()])?;
     if alternate > 0 && Buffer::from(alternate as i32).is_valid() {
         exec("buffer #")
     } else {

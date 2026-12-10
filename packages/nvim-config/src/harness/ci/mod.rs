@@ -1,4 +1,4 @@
-//! CI欄の状態管理。`gh`は別スレッドで実行し、結果をlibuvのAsyncHandleでメインスレッドへ戻す。
+//! CI欄の状態管理。`gh`は別スレッドで実行し、結果を`nvim::spawn`でメインスレッドへ戻す。
 //! ハーネスが表示されている間は30秒ごとに一覧を取り直し、表示後に始まったrunも拾う。
 //! 実行中・保留のrunがある間は、経過時間を進めるため毎秒再描画する。
 //! 一覧のrunはjobも取得し、Durationをjobが動いた時間で出す。完了したrunのjobは変わらないため
@@ -13,10 +13,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::nvim::{self, Timer};
+
 use super::github::Fetched;
 use fetch::Response;
 use model::{CiLine, Fetch, Job, JobLog, More, Node, Run, Target, View};
-use nvim_oxi::libuv::{AsyncHandle, TimerHandle};
 
 /// ハーネスを表示している間の更新間隔（秒）。変化がなければ304でAPI回数を消費しない。
 const POLL_SECONDS: i64 = 30;
@@ -58,8 +59,8 @@ struct Ci {
 struct Runtime {
     sender: Sender<Response>,
     receiver: Receiver<Response>,
-    wake: AsyncHandle,
-    _timer: TimerHandle,
+    hooks: Hooks,
+    _timer: Timer,
 }
 
 thread_local! {
@@ -85,32 +86,18 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// AsyncHandleと毎秒のtimerを用意する。2回目以降は何もしない。
-pub fn init(hooks: Hooks) -> nvim_oxi::Result<()> {
+/// 結果を受け取るchannelと毎秒のtimerを用意する。2回目以降は何もしない。
+pub fn init(hooks: Hooks) -> nvim::Result<()> {
     if RUNTIME.with_borrow(Option::is_some) {
         return Ok(());
     }
     let (sender, receiver) = channel();
-    // libuvのcallbackからはNeovim APIを直接呼ばず、次のevent loopで処理する。
-    let wake = AsyncHandle::new(move || {
-        nvim_oxi::schedule(move |_| {
-            drain(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
-    let timer = TimerHandle::start(Duration::from_secs(1), Duration::from_secs(1), move |_| {
-        nvim_oxi::schedule(move |_| {
-            tick(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
+    let timer = Timer::repeat(Duration::from_secs(1), move || tick(hooks))?;
     RUNTIME.with_borrow_mut(|rt| {
         *rt = Some(Runtime {
             sender,
             receiver,
-            wake,
+            hooks,
             _timer: timer,
         })
     });
@@ -125,18 +112,20 @@ where
     if !ci.inflight.insert(key) {
         return;
     }
-    let Some((sender, wake)) =
-        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.wake.clone())))
+    let Some((sender, hooks)) =
+        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.hooks)))
     else {
         ci.inflight.remove(&key);
         return;
     };
-    std::thread::spawn(move || {
-        for response in work() {
-            let _ = sender.send(response);
-        }
-        let _ = wake.send();
-    });
+    nvim::spawn(
+        move || {
+            for response in work() {
+                let _ = sender.send(response);
+            }
+        },
+        move || drain(hooks),
+    );
 }
 
 fn request_runs(ci: &mut Ci) {
