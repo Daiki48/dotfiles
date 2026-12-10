@@ -259,8 +259,24 @@ fn load_config(
 }
 
 fn sorted_entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
-    let mut entries = fs::read_dir(path)
-        .with_context(|| format!("cannot read directory {}", path.display()))?
+    let directory =
+        fs::read_dir(path).with_context(|| format!("cannot read directory {}", path.display()))?;
+    sort_entries(path, directory)
+}
+
+/// 権限不足で開けない場合だけ`None`を返す。読めないdirectoryは削除候補にもならない。
+fn sorted_entries_unless_denied(path: &Path) -> Result<Option<Vec<fs::DirEntry>>> {
+    match fs::read_dir(path) {
+        Ok(directory) => sort_entries(path, directory).map(Some),
+        Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(cause) => {
+            Err(cause).with_context(|| format!("cannot read directory {}", path.display()))
+        }
+    }
+}
+
+fn sort_entries(path: &Path, directory: fs::ReadDir) -> Result<Vec<fs::DirEntry>> {
+    let mut entries = directory
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("cannot enumerate directory {}", path.display()))?;
     entries.sort_by_key(|entry| entry.file_name());
@@ -478,7 +494,26 @@ fn cache_is_ignored(repository: &Path, path: &Path) -> Result<bool> {
     }
 }
 
+/// 走査上限を超えたrootは、途中までの候補も含めて扱わず、他のrootの処理を続ける。
 fn discover_under(root: &Path, codex: bool) -> Result<Vec<Candidate>> {
+    match discover_with_limit(root, codex, MAX_DISCOVERY_ENTRIES)? {
+        Some(candidates) => Ok(candidates),
+        None => {
+            println!(
+                "SkipScanRoot\t走査上限を超えたためこのrootの候補は扱いません\t{}",
+                root.display()
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// 上限を超えた場合は`None`を返す。rootそのものを読めない場合は従来どおり失敗する。
+fn discover_with_limit(
+    root: &Path,
+    codex: bool,
+    max_entries: usize,
+) -> Result<Option<Vec<Candidate>>> {
     validate_scan_root(root)?;
     let mut candidates = Vec::new();
     let mut visited = 0usize;
@@ -487,13 +522,24 @@ fn discover_under(root: &Path, codex: bool) -> Result<Vec<Candidate>> {
         if depth > MAX_DISCOVERY_DEPTH {
             continue;
         }
-        for entry in sorted_entries(&directory)? {
+        let entries = if directory == root {
+            sorted_entries(&directory)?
+        } else {
+            match sorted_entries_unless_denied(&directory)? {
+                Some(entries) => entries,
+                None => {
+                    println!(
+                        "RetainUnreadable\t読み取り権限がないため走査しません\t{}",
+                        directory.display()
+                    );
+                    continue;
+                }
+            }
+        };
+        for entry in entries {
             visited += 1;
-            if visited > MAX_DISCOVERY_ENTRIES {
-                anyhow::bail!(
-                    "scan root exceeds the discovery entry safety limit: {}",
-                    root.display()
-                );
+            if visited > max_entries {
+                return Ok(None);
             }
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)
@@ -536,7 +582,14 @@ fn discover_under(root: &Path, codex: bool) -> Result<Vec<Candidate>> {
                         continue;
                     }
                 };
-                for child in sorted_entries(&path)? {
+                let Some(children) = sorted_entries_unless_denied(&path)? else {
+                    println!(
+                        "RetainUnreadable\t読み取り権限がないため走査しません\t{}",
+                        path.display()
+                    );
+                    continue;
+                };
+                for child in children {
                     let child_path = child.path();
                     let snapshot = match scan_path(&child_path) {
                         Ok(snapshot) => snapshot,
@@ -604,7 +657,7 @@ fn discover_under(root: &Path, codex: bool) -> Result<Vec<Candidate>> {
             stack.push((path, depth + 1));
         }
     }
-    Ok(candidates)
+    Ok(Some(candidates))
 }
 
 fn validate_lsof_warnings(stderr: &[u8], protected_scopes: &BTreeSet<PathBuf>) -> Result<()> {
@@ -1563,6 +1616,73 @@ mod tests {
         assert!(candidates.iter().any(|item| {
             item.kind == CandidateKind::Trash && item.path == repository.join(".codex-trash/old")
         }));
+    }
+
+    #[test]
+    fn unreadable_directories_are_retained_without_stopping_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = TestDirectory::new("unreadable");
+        fixture.isolated_repository();
+        let repository = fixture.0.join("repository");
+        for relative in [
+            "locked/target",
+            "repository/target",
+            "repository/.codex-trash/old",
+            "repository/.codex-trash/old-b",
+        ] {
+            fs::create_dir_all(fixture.0.join(relative)).unwrap();
+        }
+        fs::write(repository.join("Cargo.toml"), "[package]").unwrap();
+        let locked = fixture.0.join("locked");
+        let lock = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(&locked, 0o000);
+        // rootで実行される環境では権限で読取を拒否できないため検証しない。
+        if fs::read_dir(&locked).is_ok() {
+            lock(&locked, 0o755);
+            return;
+        }
+        let candidates = discover_under(&fixture.0, false);
+        lock(&locked, 0o755);
+        let candidates = candidates.unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert!(
+            candidates
+                .iter()
+                .all(|item| !item.path.starts_with(&locked))
+        );
+
+        // trash directory自体を読めない場合も、その中身を候補にせず他の探索を続ける。
+        let trash = repository.join(".codex-trash");
+        lock(&trash, 0o000);
+        let candidates = discover_under(&fixture.0, false);
+        lock(&trash, 0o755);
+        let candidates = candidates.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, repository.join("target"));
+
+        // root自体を読めない場合は従来どおり停止する。
+        lock(&fixture.0, 0o000);
+        let result = discover_under(&fixture.0, false);
+        lock(&fixture.0, 0o755);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn discovery_limit_skips_only_the_exceeding_root() {
+        let fixture = TestDirectory::new("discovery-limit");
+        fixture.isolated_repository();
+        let repository = fixture.0.join("repository");
+        fs::create_dir_all(repository.join("target")).unwrap();
+        fs::write(repository.join("Cargo.toml"), "[package]").unwrap();
+
+        // 上限を超えたrootは途中までの候補を返さない。
+        assert!(discover_with_limit(&fixture.0, false, 2).unwrap().is_none());
+        let candidates = discover_with_limit(&fixture.0, false, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
     }
 
     #[test]
