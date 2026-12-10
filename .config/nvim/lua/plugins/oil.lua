@@ -12,9 +12,9 @@ return {
 
   config = function()
     require("oil").setup({
-      -- Oil will take over directory buffers (e.g. `vim .` or `:e src/`)
-      -- Set to false if you want some other plugin (e.g. netrw) to open when you edit directories.
-      default_file_explorer = true,
+      -- ディレクトリのbuffer（`nvim .`、`:e src/`）はnvim-configのファイラーが開く。
+      -- oil.nvimは編集機能を移すまで`;ee`のfloatだけで使う。
+      default_file_explorer = false,
       -- Id is automatically added at the beginning, and name at the end
       -- See :help oil-columns
       columns = {

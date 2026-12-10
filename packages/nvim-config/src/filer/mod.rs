@@ -1,0 +1,616 @@
+//! ファイラー。ディレクトリを`filer:///path/`という名前のbufferで表示する。
+//!
+//! ファイルから`-`で親ディレクトリを開き、`nvim .`・`:e dir/`もこれで開く（netrwの置き換え）。
+//! 各行は`/{id} {名前}`で、IDから元の項目を引く（段階的に、編集してファイル操作へ反映する）。
+
+mod icon_table;
+mod icons;
+mod listing;
+mod preview;
+mod view;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::nvim::{
+    self, Buffer, Keymap, Result, Scope, Value, Window, api, call_function, create_autocmd,
+    create_namespace, dict, echo, echo_err, exec, get_option, set_keymap, set_option, set_var,
+};
+use icons::Color;
+use listing::Entry;
+use view::Row;
+
+const SCHEME: &str = "filer://";
+const NAMESPACE: &str = "nvim_config_filer";
+const FILETYPE: &str = "filer";
+/// ファイラーを開く前のbuffer（`q`で戻る先）を持つwindow変数。
+const RETURN_VAR: &str = "filer_return";
+
+/// ファイラーのwindowで使うwindow option。他のbufferに移ったら、globalの値に戻す。
+const WINDOW_OPTIONS: [(&str, WinValue); 7] = [
+    ("conceallevel", WinValue::Int(3)),
+    ("concealcursor", WinValue::Str("nvic")),
+    ("wrap", WinValue::Bool(false)),
+    ("list", WinValue::Bool(false)),
+    ("spell", WinValue::Bool(false)),
+    ("cursorcolumn", WinValue::Bool(false)),
+    ("foldcolumn", WinValue::Str("0")),
+];
+
+#[derive(Clone, Copy)]
+enum WinValue {
+    Int(i64),
+    Str(&'static str),
+    Bool(bool),
+}
+
+impl From<WinValue> for Value {
+    fn from(value: WinValue) -> Self {
+        match value {
+            WinValue::Int(n) => n.into(),
+            WinValue::Str(s) => s.into(),
+            WinValue::Bool(b) => b.into(),
+        }
+    }
+}
+
+/// IDで引ける項目。
+struct Known {
+    dir: PathBuf,
+    entry: Entry,
+}
+
+thread_local! {
+    /// パスごとのID。同じパスには同じIDを使い続ける。
+    static IDS: RefCell<HashMap<PathBuf, u64>> = RefCell::new(HashMap::new());
+    static ENTRIES: RefCell<HashMap<u64, Known>> = RefCell::new(HashMap::new());
+    static NEXT_ID: Cell<u64> = const { Cell::new(0) };
+    static SHOW_HIDDEN: Cell<bool> = const { Cell::new(true) };
+    /// 次に表示したときにカーソルを置く項目の名前（ディレクトリごと）。
+    static PENDING: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
+}
+
+fn report(result: Result<()>) {
+    if let Err(err) = result {
+        echo_err(&format!("Filer: {err}"));
+    }
+}
+
+/// ディレクトリのbuffer名。
+pub fn url(dir: &Path) -> String {
+    let dir = dir.to_string_lossy();
+    if dir.ends_with('/') {
+        format!("{SCHEME}{dir}")
+    } else {
+        format!("{SCHEME}{dir}/")
+    }
+}
+
+/// buffer名からディレクトリを読む。ファイラーのbufferでなければ`None`。
+pub fn dir_of(name: &str) -> Option<PathBuf> {
+    let rest = name.strip_prefix(SCHEME)?;
+    let trimmed = rest.trim_end_matches('/');
+    Some(PathBuf::from(if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }))
+}
+
+pub fn setup() -> Result<()> {
+    // netrwを読み込ませない（ディレクトリはこのファイラーで開く）。
+    set_var("loaded_netrw", 1)?;
+    set_var("loaded_netrwPlugin", 1)?;
+
+    create_autocmd(&["BufReadCmd"], &format!("{SCHEME}*"), false, |args| {
+        if let Some(buf) = arg_buf(args) {
+            report(render(buf));
+        }
+    })?;
+    create_autocmd(&["BufEnter"], "*", true, |args| {
+        if let Some(buf) = arg_buf(args) {
+            report(hijack(buf));
+        }
+    })?;
+    create_autocmd(&["BufWinEnter"], "*", false, |_| restore_window_options())?;
+
+    let keymap = Keymap::new()
+        .noremap()
+        .silent()
+        .desc("親ディレクトリを開く")
+        .callback(|| report(open_parent()));
+    set_keymap("n", "-", "", &keymap)?;
+    nvim::create_user_command(
+        "Filer",
+        dict([("nargs", "?".into()), ("complete", "dir".into())]),
+        |args| {
+            let arg = args.get("args").and_then(Value::as_str).unwrap_or("");
+            let arg = if arg.is_empty() { "." } else { arg };
+            report(open_dir(&absolute(arg)?, None));
+            Ok(())
+        },
+    )
+}
+
+fn arg_buf(args: &Value) -> Option<Buffer> {
+    match args.get("buf") {
+        Some(Value::Int(n)) => i32::try_from(*n).ok().map(Buffer::from),
+        _ => None,
+    }
+}
+
+/// 末尾の`/`を除いた絶対パス。
+fn absolute(path: &str) -> Result<PathBuf> {
+    let full: String = call_function("fnamemodify", [path.into(), ":p".into()])?;
+    let trimmed = full.trim_end_matches('/');
+    Ok(PathBuf::from(if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }))
+}
+
+fn escape(text: &str) -> Result<String> {
+    call_function("fnameescape", [text.into()])
+}
+
+/// 今のwindowで`dir`を開く。`focus`があれば、その名前の項目にカーソルを置く。
+fn open_dir(dir: &Path, focus: Option<String>) -> Result<()> {
+    if let Some(name) = focus {
+        PENDING.with_borrow_mut(|p| p.insert(dir.to_path_buf(), name));
+    }
+    exec(&format!("edit {}", escape(&url(dir))?))
+}
+
+/// ファイラーでは親ディレクトリを、ファイルではそのディレクトリを開き、元の項目にカーソルを置く。
+fn open_parent() -> Result<()> {
+    let buf = Buffer::current();
+    let name = buf.name()?;
+    if let Some(dir) = dir_of(&name) {
+        let Some(parent) = dir.parent() else {
+            return Ok(());
+        };
+        let focus = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        return open_dir(parent, focus);
+    }
+    let window = Window::current();
+    let (dir, focus) = if name.is_empty() {
+        (absolute(".")?, None)
+    } else {
+        let path = absolute(&name)?;
+        let focus = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let dir = path
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+        (dir, focus)
+    };
+    // `q`で戻れるよう、開く前のbufferを覚える。
+    window.set_var(RETURN_VAR, buf)?;
+    open_dir(&dir, focus)
+}
+
+/// ディレクトリの名前のbuffer（`nvim .`、`:e dir/`）をファイラーに置き換える。
+fn hijack(buf: Buffer) -> Result<()> {
+    let name = buf.name()?;
+    if name.is_empty() || name.starts_with(SCHEME) || buf != Buffer::current() {
+        return Ok(());
+    }
+    if call_function::<i64>("isdirectory", [name.as_str().into()])? != 1 {
+        return Ok(());
+    }
+    open_dir(&absolute(&name)?, None)?;
+    if buf.is_valid() && buf != Buffer::current() {
+        api::<()>(
+            "nvim_buf_delete",
+            [buf.into(), dict([("force", true.into())])],
+        )?;
+    }
+    Ok(())
+}
+
+/// `dir`の`entry`にIDを割り当てる。
+fn register(dir: &Path, entry: &Entry) -> u64 {
+    let path = dir.join(&entry.name);
+    let id = IDS.with_borrow_mut(|ids| {
+        *ids.entry(path).or_insert_with(|| {
+            let id = NEXT_ID.get() + 1;
+            NEXT_ID.set(id);
+            id
+        })
+    });
+    ENTRIES.with_borrow_mut(|entries| {
+        entries.insert(
+            id,
+            Known {
+                dir: dir.to_path_buf(),
+                entry: entry.clone(),
+            },
+        )
+    });
+    id
+}
+
+/// 行の項目（ディレクトリと項目）。
+fn lookup(line: &str) -> Option<(PathBuf, Entry)> {
+    let (id, _) = view::parse_id(line)?;
+    ENTRIES.with_borrow(|entries| {
+        entries
+            .get(&id)
+            .map(|known| (known.dir.clone(), known.entry.clone()))
+    })
+}
+
+fn current_line(win: Window) -> Result<String> {
+    let (row, _) = win.cursor()?;
+    let buf = win.buf()?;
+    let row = i64::try_from(row).unwrap_or(1);
+    Ok(buf
+        .line_range(row - 1, row)?
+        .into_iter()
+        .next()
+        .unwrap_or_default())
+}
+
+/// カーソル下の項目。
+fn entry_under_cursor() -> Result<Option<(PathBuf, Entry)>> {
+    Ok(lookup(&current_line(Window::current())?))
+}
+
+/// ディレクトリの中身を読み直してbufferへ描く。
+fn render(buf: Buffer) -> Result<()> {
+    let Some(dir) = dir_of(&buf.name()?) else {
+        return Ok(());
+    };
+    let win = Window::current();
+    let shown_here = win.buf()? == buf;
+    // 読み直しても、カーソル下の項目に留まる。
+    let keep = if shown_here {
+        lookup(&current_line(win)?).map(|(_, entry)| entry.name)
+    } else {
+        None
+    };
+
+    let entries = listing::read(&dir, SHOW_HIDDEN.get()).unwrap_or_else(|err| {
+        echo_err(&format!("Filer: {}を読めません: {err}", dir.display()));
+        Vec::new()
+    });
+    let ids: Vec<u64> = entries.iter().map(|e| register(&dir, e)).collect();
+    let rows = view::rows(&entries, &ids);
+
+    for (name, value) in [
+        ("buftype", Value::from("nofile")),
+        ("bufhidden", "hide".into()),
+        ("buflisted", false.into()),
+        ("swapfile", false.into()),
+        ("modifiable", true.into()),
+    ] {
+        set_option(name, value, Scope::Buf(buf))?;
+    }
+    let lines: Vec<String> = rows.iter().map(|r| r.line.clone()).collect();
+    buf.set_lines(if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    })?;
+    set_option("modifiable", false, Scope::Buf(buf))?;
+    set_option("modified", false, Scope::Buf(buf))?;
+    decorate(buf, &rows)?;
+
+    if !buf.var::<bool>("filer_ready").unwrap_or(false) {
+        setup_buffer(buf)?;
+        buf.set_var("filer_ready", true)?;
+    }
+    if get_option::<String>("filetype", Scope::Buf(buf))? != FILETYPE {
+        set_option("filetype", FILETYPE, Scope::Buf(buf))?;
+    }
+
+    if shown_here {
+        apply_window_options()?;
+        let target = PENDING.with_borrow_mut(|p| p.remove(&dir)).or(keep);
+        let index = target
+            .and_then(|name| entries.iter().position(|e| e.name == name))
+            .unwrap_or(0);
+        let col = rows.get(index).map_or(0, |r| r.prefix);
+        win.set_cursor(index + 1, col)?;
+    }
+    Ok(())
+}
+
+fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
+    define_highlights(rows)?;
+    let ns = create_namespace(NAMESPACE)?;
+    buf.clear_namespace(ns)?;
+    for (line, row) in rows.iter().enumerate() {
+        buf.set_extmark(
+            ns,
+            line,
+            0,
+            dict([("end_col", row.prefix.into()), ("conceal", "".into())]),
+        )?;
+        let mut chunks = vec![Value::List(vec![
+            format!("{} ", row.icon.glyph).into(),
+            icons::group(row.icon.color).into(),
+        ])];
+        chunks.extend(
+            row.columns
+                .iter()
+                .map(|(text, hl)| Value::List(vec![text.as_str().into(), (*hl).into()])),
+        );
+        buf.set_extmark(
+            ns,
+            line,
+            row.prefix,
+            dict([
+                ("virt_text", Value::List(chunks)),
+                ("virt_text_pos", "inline".into()),
+            ]),
+        )?;
+        if let Some(hl) = row.name_hl {
+            buf.set_extmark(
+                ns,
+                line,
+                row.prefix,
+                dict([("end_col", row.line.len().into()), ("hl_group", hl.into())]),
+            )?;
+        }
+        if let Some(eol) = &row.eol {
+            buf.set_extmark(
+                ns,
+                line,
+                0,
+                dict([
+                    (
+                        "virt_text",
+                        Value::List(vec![Value::List(vec![
+                            eol.as_str().into(),
+                            view::LINK_TARGET_HL.into(),
+                        ])]),
+                    ),
+                    ("virt_text_pos", "eol".into()),
+                ]),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// colorschemeの`:hi clear`で消えるため、描くたびに定義する。既存の定義は上書きしない。
+fn define_highlights(rows: &[Row]) -> Result<()> {
+    let set = |name: &str, opts: Value| api::<()>("nvim_set_hl", [0.into(), name.into(), opts]);
+    for (name, link) in [
+        (view::PERMISSION_HL, "Comment"),
+        (view::SIZE_HL, "Number"),
+        (view::LINK_HL, "Constant"),
+        (view::LINK_TARGET_HL, "Comment"),
+    ] {
+        set(
+            name,
+            dict([("default", true.into()), ("link", link.into())]),
+        )?;
+    }
+    let colors: HashSet<&str> = rows
+        .iter()
+        .filter_map(|r| match r.icon.color {
+            Color::Hex(hex) => Some(hex),
+            Color::Group(_) => None,
+        })
+        .collect();
+    for hex in colors {
+        set(
+            &icons::group(Color::Hex(hex)),
+            dict([("default", true.into()), ("fg", hex.into())]),
+        )?;
+    }
+    Ok(())
+}
+
+/// ファイラーのwindowのoptionを設定する。
+fn apply_window_options() -> Result<()> {
+    for (name, value) in WINDOW_OPTIONS {
+        set_option(name, value, Scope::Local)?;
+    }
+    Ok(())
+}
+
+/// ファイラー以外のbufferを表示したwindowで、ファイラーの値のまま残ったoptionをglobalの値に
+/// 戻す。windowを移ったbufferは、直前のwindowのoptionを引き継ぐため。ftpluginなどが別の値に
+/// した（ファイラーの値と違う）optionは変えない。
+fn restore_window_options() {
+    let is_filer = Buffer::current()
+        .name()
+        .is_ok_and(|name| name.starts_with(SCHEME));
+    if is_filer {
+        return;
+    }
+    for (name, value) in WINDOW_OPTIONS {
+        let Ok(local) = get_option::<Value>(name, Scope::Local) else {
+            continue;
+        };
+        if local == Value::from(value)
+            && let Ok(global) = get_option::<Value>(name, Scope::Global)
+            && global != local
+        {
+            let _ = set_option(name, global, Scope::Local);
+        }
+    }
+}
+
+/// 開き方。キーはoil.nvimの設定に合わせる。
+#[derive(Clone, Copy)]
+enum Open {
+    Edit,
+    Vsplit,
+    Split,
+    Tab,
+}
+
+#[derive(Clone, Copy)]
+enum Act {
+    Open(Open),
+    Preview,
+    Close,
+    Refresh,
+    Parent,
+    Cwd,
+    Cd,
+    Tcd,
+    External,
+    ToggleHidden,
+    Help,
+}
+
+const KEYMAPS: [(&str, Act, &str); 15] = [
+    ("<CR>", Act::Open(Open::Edit), "開く"),
+    ("<C-s>", Act::Open(Open::Vsplit), "縦に分割して開く"),
+    ("<C-h>", Act::Open(Open::Split), "横に分割して開く"),
+    ("<C-t>", Act::Open(Open::Tab), "タブで開く"),
+    ("<C-p>", Act::Preview, "プレビューを開閉する"),
+    ("q", Act::Close, "閉じて元のbufferへ戻る"),
+    ("<C-l>", Act::Refresh, "読み直す"),
+    ("-", Act::Parent, "親ディレクトリを開く"),
+    ("_", Act::Cwd, "カレントディレクトリを開く"),
+    ("`", Act::Cd, ":cdでこのディレクトリへ移る"),
+    ("~", Act::Tcd, ":tcdでこのディレクトリへ移る"),
+    ("gx", Act::External, "外部のアプリで開く"),
+    ("g.", Act::ToggleHidden, "隠しファイルの表示を切り替える"),
+    ("g?", Act::Help, "キーの一覧"),
+    ("<2-LeftMouse>", Act::Open(Open::Edit), "開く"),
+];
+
+fn setup_buffer(buf: Buffer) -> Result<()> {
+    for (lhs, act, desc) in KEYMAPS {
+        let keymap = Keymap::new()
+            .noremap()
+            .silent()
+            .nowait()
+            .desc(desc)
+            .callback(move || report(run(act)));
+        buf.set_keymap("n", lhs, "", &keymap)?;
+    }
+    // 開いたままのbufferへ戻ったときは、読み直して最新にする。
+    buf.on(&["BufEnter"], move || {
+        if buf == Buffer::current() {
+            report(render(buf));
+        }
+    })?;
+    buf.on(&["CursorMoved"], || report(on_cursor_moved()))
+}
+
+/// カーソルを名前より左へ行かせず、プレビューを追従させる。
+fn on_cursor_moved() -> Result<()> {
+    let win = Window::current();
+    let line = current_line(win)?;
+    if let Some((_, start)) = view::parse_id(&line) {
+        let (row, col) = win.cursor()?;
+        if col < start {
+            win.set_cursor(row, start)?;
+        }
+    }
+    if preview::is_open()
+        && let Some((dir, entry)) = lookup(&line)
+    {
+        preview::update(&dir.join(&entry.name), entry.is_dir(), SHOW_HIDDEN.get())?;
+    }
+    Ok(())
+}
+
+fn run(act: Act) -> Result<()> {
+    let buf = Buffer::current();
+    let dir = dir_of(&buf.name()?).unwrap_or_else(|| PathBuf::from("."));
+    match act {
+        Act::Open(how) => select(how),
+        Act::Preview => match entry_under_cursor()? {
+            Some((dir, entry)) => {
+                preview::toggle(&dir.join(&entry.name), entry.is_dir(), SHOW_HIDDEN.get())
+            }
+            None => Ok(()),
+        },
+        Act::Close => close(),
+        Act::Refresh => render(buf),
+        Act::Parent => open_parent(),
+        Act::Cwd => open_dir(&absolute(".")?, None),
+        Act::Cd | Act::Tcd => {
+            let cmd = if matches!(act, Act::Cd) { "cd" } else { "tcd" };
+            exec(&format!("{cmd} {}", escape(&dir.to_string_lossy())?))?;
+            echo(&format!("{cmd}: {}", dir.display()));
+            Ok(())
+        }
+        Act::External => match entry_under_cursor()? {
+            Some((dir, entry)) => {
+                let path = dir.join(&entry.name).to_string_lossy().into_owned();
+                call_function::<Value>("luaeval", ["vim.ui.open(_A)".into(), path.into()])
+                    .map(|_| ())
+            }
+            None => Ok(()),
+        },
+        Act::ToggleHidden => {
+            SHOW_HIDDEN.set(!SHOW_HIDDEN.get());
+            render(buf)
+        }
+        Act::Help => {
+            let lines: Vec<String> = KEYMAPS
+                .iter()
+                .filter(|(lhs, _, _)| !lhs.contains("Mouse"))
+                .map(|(lhs, _, desc)| format!("{lhs:<8} {desc}"))
+                .collect();
+            echo(&lines.join("\n"));
+            Ok(())
+        }
+    }
+}
+
+/// カーソル下の項目を開く。ディレクトリはファイラーで、ファイルは相対パスで開く。
+fn select(how: Open) -> Result<()> {
+    let Some((dir, entry)) = entry_under_cursor()? else {
+        return Ok(());
+    };
+    let path = dir.join(&entry.name);
+    let cmd = match how {
+        Open::Edit => "edit",
+        Open::Vsplit => "vsplit",
+        Open::Split => "split",
+        Open::Tab => "tabedit",
+    };
+    if entry.is_dir() {
+        return exec(&format!("{cmd} {}", escape(&url(&path))?));
+    }
+    preview::close();
+    let relative: String = call_function(
+        "fnamemodify",
+        [path.to_string_lossy().into_owned().into(), ":.".into()],
+    )?;
+    exec(&format!("{cmd} {}", escape(&relative)?))
+}
+
+/// 開く前のbufferへ戻る。無ければ空のbufferにする。
+fn close() -> Result<()> {
+    preview::close();
+    let win = Window::current();
+    let back = win
+        .var::<i32>(RETURN_VAR)
+        .ok()
+        .map(Buffer::from)
+        .filter(|b| b.is_valid() && b.name().is_ok_and(|n| !n.starts_with(SCHEME)));
+    match back {
+        Some(buf) => buf.set_current(),
+        None => exec("enew"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_and_dir_of_round_trip() {
+        assert_eq!(url(Path::new("/home/u")), "filer:///home/u/");
+        assert_eq!(url(Path::new("/")), "filer:///");
+        assert_eq!(dir_of("filer:///home/u/"), Some(PathBuf::from("/home/u")));
+        assert_eq!(dir_of("filer:///"), Some(PathBuf::from("/")));
+        assert_eq!(dir_of("/home/u"), None);
+        for dir in ["/", "/a", "/a b/c"] {
+            assert_eq!(dir_of(&url(Path::new(dir))), Some(PathBuf::from(dir)));
+        }
+    }
+}
