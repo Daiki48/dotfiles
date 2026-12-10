@@ -3,7 +3,9 @@
 //! マイルストーンの行では、`<CR>`でファインダーから選べる。
 //! 取得と反映は別スレッドで行い、結果を`nvim::spawn`でメインスレッドへ戻す。
 
+pub mod create;
 pub mod model;
+pub mod template;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -142,12 +144,7 @@ fn show(kind: Kind, number: u64, cwd: PathBuf, base: Fields, hooks: Hooks) -> Re
     buf.on(&["BufWipeout"], move || {
         DRAFTS.with_borrow_mut(|d| d.remove(&handle));
     })?;
-    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
-        if let Err(err) = choose(handle) {
-            echo_err(&format!("Harness: {err}"));
-        }
-    });
-    buf.set_keymap("n", "<CR>", "", &keymap)?;
+    map_choose(buf, cwd.clone())?;
     DRAFTS.with_borrow_mut(|d| {
         d.insert(
             handle,
@@ -169,17 +166,25 @@ fn show(kind: Kind, number: u64, cwd: PathBuf, base: Fields, hooks: Hooks) -> Re
     Ok(())
 }
 
+/// frontmatterのbufferで`<CR>`を候補の選択にする。
+fn map_choose(buf: Buffer, cwd: PathBuf) -> Result<()> {
+    let handle = buf.handle();
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        if let Err(err) = choose(handle, cwd.clone()) {
+            echo_err(&format!("Harness: {err}"));
+        }
+    });
+    buf.set_keymap("n", "<CR>", "", &keymap)
+}
+
 /// `<CR>`: ラベル・担当・マイルストーンの行なら、候補から選ぶ。それ以外は通常の`<CR>`。
-fn choose(handle: i32) -> Result<()> {
+fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
     let buf = Buffer::from(handle);
     let lines = buf.lines()?;
     let (line, _) = Window::current().cursor()?;
     let key = model::key_at(&lines, line.saturating_sub(1));
     let Some(key @ (Key::Labels | Key::Assignees | Key::Milestone)) = key else {
         return call_function("feedkeys", ["\r".into(), "n".into()]);
-    };
-    let Some(cwd) = DRAFTS.with_borrow(|d| d.get(&handle).map(|d| d.cwd.clone())) else {
-        return Ok(());
     };
     let current = lines[line - 1]
         .split_once(':')

@@ -216,6 +216,19 @@ const EDIT_HOOKS: edit::Hooks = edit::Hooks {
     saved: COMMENT_HOOKS.posted,
 };
 
+const CREATE_HOOKS: edit::create::Hooks = edit::create::Hooks {
+    created: |kind, number| {
+        report(open_github(match kind {
+            comment::Kind::Issue => GithubItem::Issue(number),
+            comment::Kind::Pr => GithubItem::Pr(number),
+        }))
+    },
+};
+
+/// 今のリポジトリにIssue・PRを新規作成するキー。
+const CREATE_KEYMAPS: [(&str, comment::Kind); 2] =
+    [(";hI", comment::Kind::Issue), (";hP", comment::Kind::Pr)];
+
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
@@ -226,6 +239,18 @@ pub fn setup() -> Result<()> {
         dict([("desc", "エージェント用ハーネスを開く".into())]),
         |_| open(),
     )?;
+    for (lhs, kind) in CREATE_KEYMAPS {
+        let keymap = Keymap::new()
+            .noremap()
+            .silent()
+            .desc(&format!("Harness: 新しい{}", kind.name()))
+            .callback(move || {
+                if let Ok(dir) = cwd() {
+                    report(edit::create::open(kind, dir, CREATE_HOOKS));
+                }
+            });
+        nvim::set_keymap("n", lhs, "", &keymap)?;
+    }
 
     // autocmdはモジュールが公開する`harness_refresh`を呼ぶ。
     // buffer名やjob状態が確定してから描画するため、`vim.schedule`で次のevent loopへ回す。

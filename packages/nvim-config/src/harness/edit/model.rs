@@ -17,7 +17,7 @@ pub const FETCH_QUERY: &str = "query($owner: String!, $name: String!, $number: I
 }";
 
 /// frontmatterの区切り。
-const FENCE: &str = "---";
+pub(super) const FENCE: &str = "---";
 
 #[derive(Debug, Deserialize)]
 pub struct Response {
@@ -81,18 +81,31 @@ pub struct Fields {
     pub body: String,
 }
 
-/// frontmatterの項目。並び順はこの順。
+/// frontmatterの項目。`Base`・`Draft`はPRの新規作成でだけ使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Title,
     State,
+    Base,
+    Draft,
     Labels,
     Assignees,
     Milestone,
 }
 
 impl Key {
-    const ALL: [Key; 5] = [
+    const ALL: [Key; 7] = [
+        Key::Title,
+        Key::State,
+        Key::Base,
+        Key::Draft,
+        Key::Labels,
+        Key::Assignees,
+        Key::Milestone,
+    ];
+
+    /// 編集bufferの項目。並び順はこの順。
+    const EDIT: [Key; 5] = [
         Key::Title,
         Key::State,
         Key::Labels,
@@ -104,6 +117,8 @@ impl Key {
         match self {
             Key::Title => "title",
             Key::State => "state",
+            Key::Base => "base",
+            Key::Draft => "draft",
             Key::Labels => "labels",
             Key::Assignees => "assignees",
             Key::Milestone => "milestone",
@@ -141,24 +156,29 @@ pub fn fields(kind: Kind, node: Node) -> Result<Fields, String> {
 }
 
 /// 改行をLFにそろえ、末尾の空白・空行を除く。
-fn normalize_body(body: &str) -> String {
+pub(super) fn normalize_body(body: &str) -> String {
     body.replace("\r\n", "\n").trim_end().to_string()
 }
 
 /// 編集用bufferの行。
 pub fn render(fields: &Fields) -> Vec<String> {
+    let values: Vec<(Key, String)> = Key::EDIT
+        .into_iter()
+        .map(|key| (key, value(fields, key)))
+        .collect();
+    render_frontmatter(&values, &fields.body)
+}
+
+/// frontmatterの`key: value`を並べ、空行を挟んで本文を続ける。
+pub(super) fn render_frontmatter(values: &[(Key, String)], body: &str) -> Vec<String> {
     let mut lines = vec![FENCE.to_string()];
-    for key in Key::ALL {
-        lines.push(
-            format!("{}: {}", key.name(), value(fields, key))
-                .trim_end()
-                .to_string(),
-        );
+    for (key, value) in values {
+        lines.push(format!("{}: {value}", key.name()).trim_end().to_string());
     }
     lines.push(FENCE.to_string());
     lines.push(String::new());
-    if !fields.body.is_empty() {
-        lines.extend(fields.body.split('\n').map(str::to_string));
+    if !body.is_empty() {
+        lines.extend(body.split('\n').map(str::to_string));
     }
     lines
 }
@@ -171,6 +191,7 @@ pub fn value(fields: &Fields, key: Key) -> String {
         Key::Labels => fields.labels.join(", "),
         Key::Assignees => fields.assignees.join(", "),
         Key::Milestone => fields.milestone.clone().unwrap_or_default(),
+        Key::Base | Key::Draft => String::new(),
     }
 }
 
@@ -189,50 +210,80 @@ pub fn key_at(lines: &[String], line: usize) -> Option<Key> {
 
 /// 編集用bufferを読む。
 pub fn parse(lines: &[String]) -> Result<Fields, String> {
-    if lines.first().map(String::as_str) != Some(FENCE) {
-        return Err("1行目が --- ではありません".to_string());
-    }
-    let end = lines
-        .iter()
-        .skip(1)
-        .position(|l| l == FENCE)
-        .map(|i| i + 1)
-        .ok_or("frontmatterを閉じる --- がありません")?;
-    let mut found: Vec<(Key, String)> = Vec::new();
-    for line in &lines[1..end] {
-        if line.trim().is_empty() {
-            continue;
+    let front = Frontmatter::parse(lines, &Key::EDIT)?;
+    Ok(Fields {
+        title: front.get(Key::Title)?,
+        state: front.get(Key::State)?.to_lowercase(),
+        labels: list(&front.get(Key::Labels)?),
+        assignees: list(&front.get(Key::Assignees)?),
+        milestone: front.milestone()?,
+        body: front.body,
+    })
+}
+
+/// 読み取ったfrontmatterと本文。
+pub(super) struct Frontmatter {
+    values: Vec<(Key, String)>,
+    pub body: String,
+}
+
+impl Frontmatter {
+    /// `keys`だけを受け付けて読む。どれかが欠けていればエラー。
+    pub fn parse(lines: &[String], keys: &[Key]) -> Result<Self, String> {
+        if lines.first().map(String::as_str) != Some(FENCE) {
+            return Err("1行目が --- ではありません".to_string());
         }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| format!("項目として読めない行があります: {line}"))?;
-        let key = Key::from_name(name.trim())
-            .ok_or_else(|| format!("知らない項目です: {}", name.trim()))?;
-        if found.iter().any(|(k, _)| *k == key) {
-            return Err(format!("{} が2回あります", key.name()));
+        let end = lines
+            .iter()
+            .skip(1)
+            .position(|l| l == FENCE)
+            .map(|i| i + 1)
+            .ok_or("frontmatterを閉じる --- がありません")?;
+        let mut values: Vec<(Key, String)> = Vec::new();
+        for line in &lines[1..end] {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| format!("項目として読めない行があります: {line}"))?;
+            let key = Key::from_name(name.trim())
+                .filter(|key| keys.contains(key))
+                .ok_or_else(|| format!("知らない項目です: {}", name.trim()))?;
+            if values.iter().any(|(k, _)| *k == key) {
+                return Err(format!("{} が2回あります", key.name()));
+            }
+            values.push((key, value.trim().to_string()));
         }
-        found.push((key, value.trim().to_string()));
+        if let Some(missing) = keys
+            .iter()
+            .find(|key| !values.iter().any(|(k, _)| k == *key))
+        {
+            return Err(format!("{} の行がありません", missing.name()));
+        }
+        let mut body = &lines[end + 1..];
+        // 区切りの後の1行の空行は、描画で入れたもの。
+        if body.first().is_some_and(|l| l.trim().is_empty()) {
+            body = &body[1..];
+        }
+        Ok(Self {
+            values,
+            body: normalize_body(&body.join("\n")),
+        })
     }
-    let get = |key: Key| -> Result<String, String> {
-        found
+
+    pub fn get(&self, key: Key) -> Result<String, String> {
+        self.values
             .iter()
             .find(|(k, _)| *k == key)
             .map(|(_, v)| v.clone())
             .ok_or_else(|| format!("{} の行がありません", key.name()))
-    };
-    let mut body = &lines[end + 1..];
-    // 区切りの後の1行の空行は、描画で入れたもの。
-    if body.first().is_some_and(|l| l.trim().is_empty()) {
-        body = &body[1..];
     }
-    Ok(Fields {
-        title: get(Key::Title)?,
-        state: get(Key::State)?.to_lowercase(),
-        labels: list(&get(Key::Labels)?),
-        assignees: list(&get(Key::Assignees)?),
-        milestone: Some(get(Key::Milestone)?).filter(|m| !m.is_empty() && m != "-"),
-        body: normalize_body(&body.join("\n")),
-    })
+
+    /// マイルストーン。空か`-`ならなし。
+    pub fn milestone(&self) -> Result<Option<String>, String> {
+        Ok(Some(self.get(Key::Milestone)?).filter(|m| !m.is_empty() && m != "-"))
+    }
 }
 
 /// `a, b`を重複なく並べる。空か`-`なら空。
