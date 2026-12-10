@@ -25,6 +25,11 @@ local opts = {
   dev = {
     path = "/media/develop/neovim-plugin/",
   },
+  -- luarocks が必要なプラグインは無い。有効のままだと、使わない hererocks が
+  -- 未導入として :checkhealth lazy でエラーになる。
+  rocks = {
+    enabled = false,
+  },
 }
 
 require("lazy").setup(plugins, opts)
