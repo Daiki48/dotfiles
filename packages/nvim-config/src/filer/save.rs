@@ -206,7 +206,11 @@ fn follow(action: &Action) -> Result<()> {
                     }
                 } else if let Some(rest) = under(Path::new(&name), from) {
                     let new = rejoin(to, rest).to_string_lossy().into_owned();
-                    rename_buffer(buf, &name, &new)?;
+                    // 開いたときと同じく、cwdからの相対パスで表示する。
+                    let shown: String =
+                        call_function("fnamemodify", [new.as_str().into(), ":.".into()])
+                            .unwrap_or(new);
+                    rename_buffer(buf, &name, &shown)?;
                     if is_loaded(buf) && !is_modified(buf) {
                         // 新しい名前のファイルとして読み直す（`:w`で上書き確認が出ないように）。
                         call_function::<Value>(

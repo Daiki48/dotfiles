@@ -3,7 +3,9 @@
 //! ファイルから`-`で親ディレクトリを開き、`nvim .`・`:e dir/`もこれで開く（netrwの置き換え）。
 //! 各行は`/{id} {名前}`で、IDから元の項目を引く。bufferを編集して`:w`すると、
 //! 作成・リネーム・移動・コピー・削除として反映する（`save`）。
+//! 各行の左にgitの状態を出す（`git`）。`;ee`はfloatで開く。
 
+mod git;
 mod icon_table;
 mod icons;
 mod listing;
@@ -16,6 +18,7 @@ mod view;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::nvim::{
     self, Buffer, Keymap, Result, Scope, Value, Window, api, call_function, create_autocmd,
@@ -29,12 +32,22 @@ const SCHEME: &str = "filer://";
 const NAMESPACE: &str = "nvim_config_filer";
 /// 編集で増えた行（`yyp`など）のIDを隠すextmarkの名前空間。
 const EDIT_NAMESPACE: &str = "nvim_config_filer_edit";
+const GIT_NAMESPACE: &str = "nvim_config_filer_git";
 const FILETYPE: &str = "filer";
 /// ファイラーを開く前のbuffer（`q`で戻る先）を持つwindow変数。
 const RETURN_VAR: &str = "filer_return";
+/// ファイラーのfloatであることを示すwindow変数。
+const FLOAT_VAR: &str = "filer_float";
+/// floatを開いたwindow（floatからファイルを開く先）を持つwindow変数。
+const ORIGIN_VAR: &str = "filer_origin";
+/// floatの周りの余白と最大幅（oil.nvimの設定に合わせる）。
+const FLOAT_PADDING: i64 = 4;
+const FLOAT_MAX_WIDTH: i64 = 100;
 
 /// ファイラーのwindowで使うwindow option。他のbufferに移ったら、globalの値に戻す。
-const WINDOW_OPTIONS: [(&str, WinValue); 7] = [
+const WINDOW_OPTIONS: [(&str, WinValue); 8] = [
+    // gitの状態（stage済みと作業ツリー）の2文字。
+    ("signcolumn", WinValue::Str("yes:2")),
     ("conceallevel", WinValue::Int(3)),
     ("concealcursor", WinValue::Str("nvic")),
     ("wrap", WinValue::Bool(false)),
@@ -77,6 +90,9 @@ thread_local! {
     static PENDING: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
     /// bufferごとの、最後に描いたときの行のID。
     static ORIGINAL: RefCell<HashMap<i32, Vec<u64>>> = RefCell::new(HashMap::new());
+    /// bufferごとの、最後に始めたgitの読み取りの番号。古い結果は捨てる。
+    static GIT_LATEST: RefCell<HashMap<i32, u64>> = RefCell::new(HashMap::new());
+    static GIT_COUNTER: Cell<u64> = const { Cell::new(0) };
 }
 
 /// 最後に描いたときの`buf`の行のID。
@@ -146,12 +162,20 @@ pub fn setup() -> Result<()> {
     })?;
     create_autocmd(&["BufWinEnter"], "*", false, |_| restore_window_options())?;
 
+    create_autocmd(&["WinLeave"], "*", false, |_| close_float_later())?;
+
     let keymap = Keymap::new()
         .noremap()
         .silent()
         .desc("親ディレクトリを開く")
         .callback(|| report(open_parent()));
     set_keymap("n", "-", "", &keymap)?;
+    let keymap = Keymap::new()
+        .noremap()
+        .silent()
+        .desc("カレントディレクトリをfloatで開く")
+        .callback(|| report(absolute(".").and_then(|dir| open_float(&dir))));
+    set_keymap("n", ";ee", "", &keymap)?;
     nvim::create_user_command(
         "Filer",
         dict([("nargs", "?".into()), ("complete", "dir".into())]),
@@ -332,6 +356,7 @@ fn render(buf: Buffer) -> Result<()> {
     set_option("modified", false, Scope::Buf(buf))?;
     ORIGINAL.with_borrow_mut(|o| o.insert(buf.handle(), ids.clone()));
     decorate(buf, &rows)?;
+    refresh_git(buf, &dir);
 
     if !buf.var::<bool>("filer_ready").unwrap_or(false) {
         setup_buffer(buf)?;
@@ -343,6 +368,12 @@ fn render(buf: Buffer) -> Result<()> {
 
     if shown_here {
         apply_window_options()?;
+        if is_float(win) {
+            api::<()>(
+                "nvim_win_set_config",
+                [win.into(), dict([("title", float_title(&dir).into())])],
+            )?;
+        }
         let target = PENDING.with_borrow_mut(|p| p.remove(&dir)).or(keep);
         let index = target
             .and_then(|name| entries.iter().position(|e| e.name == name))
@@ -427,6 +458,77 @@ fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
     Ok(())
 }
 
+/// gitの状態の文字と色。
+fn git_hl(c: char) -> &'static str {
+    match c {
+        'A' => "FilerGitAdded",
+        'D' => "FilerGitDeleted",
+        'U' => "FilerGitUnmerged",
+        '?' => "FilerGitUntracked",
+        '!' => "FilerGitIgnored",
+        _ => "FilerGitModified",
+    }
+}
+
+/// gitの状態を別のthreadで読み、終わったら各行のsignに出す。
+fn refresh_git(buf: Buffer, dir: &Path) {
+    let generation = GIT_COUNTER.get() + 1;
+    GIT_COUNTER.set(generation);
+    GIT_LATEST.with_borrow_mut(|latest| latest.insert(buf.handle(), generation));
+    let slot = Arc::new(Mutex::new(None));
+    let filled = slot.clone();
+    let dir = dir.to_path_buf();
+    nvim::spawn(
+        move || {
+            let repo = git::read(&dir);
+            if let Ok(mut slot) = filled.lock() {
+                *slot = repo;
+            }
+        },
+        move || {
+            let latest = GIT_LATEST.with_borrow(|latest| latest.get(&buf.handle()).copied());
+            if latest != Some(generation) || !buf.is_valid() {
+                return;
+            }
+            let repo = slot.lock().ok().and_then(|mut slot| slot.take());
+            report(show_git(buf, repo.as_ref()));
+        },
+    );
+}
+
+fn show_git(buf: Buffer, repo: Option<&git::Repo>) -> Result<()> {
+    let ns = create_namespace(GIT_NAMESPACE)?;
+    buf.clear_namespace(ns)?;
+    let (Some(repo), Some(dir)) = (repo, dir_of(&buf.name()?)) else {
+        return Ok(());
+    };
+    for (row, line) in buf.lines()?.iter().enumerate() {
+        let Some((entry_dir, entry)) = lookup(line) else {
+            continue;
+        };
+        if entry_dir != dir {
+            continue;
+        }
+        let Some(status) = repo.status(&entry.name, entry.is_dir()) else {
+            continue;
+        };
+        // 左にstage済み、右に作業ツリーの状態を出す（signは優先度の高い順に左から並ぶ）。
+        for (c, priority) in [(status.index, 11), (status.worktree, 10)] {
+            buf.set_extmark(
+                ns,
+                row,
+                0,
+                mark(vec![
+                    ("sign_text", c.to_string().into()),
+                    ("sign_hl_group", git_hl(c).into()),
+                    ("priority", priority.into()),
+                ]),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// colorschemeの`:hi clear`で消えるため、描くたびに定義する。既存の定義は上書きしない。
 fn define_highlights(rows: &[Row]) -> Result<()> {
     let set = |name: &str, opts: Value| api::<()>("nvim_set_hl", [0.into(), name.into(), opts]);
@@ -435,6 +537,12 @@ fn define_highlights(rows: &[Row]) -> Result<()> {
         (view::SIZE_HL, "Number"),
         (view::LINK_HL, "Constant"),
         (view::LINK_TARGET_HL, "Comment"),
+        ("FilerGitAdded", "Added"),
+        ("FilerGitModified", "Changed"),
+        ("FilerGitDeleted", "Removed"),
+        ("FilerGitUnmerged", "DiagnosticError"),
+        ("FilerGitUntracked", "Special"),
+        ("FilerGitIgnored", "Comment"),
     ] {
         set(
             name,
@@ -660,10 +768,22 @@ fn select(how: Open) -> Result<()> {
         Open::Split => "split",
         Open::Tab => "tabedit",
     };
-    if entry.is_dir() {
+    if entry.is_dir() && matches!(how, Open::Edit) {
         return exec(&format!("{cmd} {}", escape(&url(&path))?));
     }
     preview::close();
+    // floatからは、floatを閉じてから元のwindowで開く。
+    let win = Window::current();
+    if is_float(win) {
+        let origin = win.var::<Window>(ORIGIN_VAR).ok();
+        win.close()?;
+        if let Some(origin) = origin.filter(|w| w.is_valid()) {
+            origin.set_current()?;
+        }
+    }
+    if entry.is_dir() {
+        return exec(&format!("{cmd} {}", escape(&url(&path))?));
+    }
     let relative: String = call_function(
         "fnamemodify",
         [path.to_string_lossy().into_owned().into(), ":.".into()],
@@ -675,6 +795,9 @@ fn select(how: Open) -> Result<()> {
 fn close() -> Result<()> {
     preview::close();
     let win = Window::current();
+    if is_float(win) {
+        return win.close();
+    }
     let back = win
         .var::<i32>(RETURN_VAR)
         .ok()
@@ -683,6 +806,76 @@ fn close() -> Result<()> {
     match back {
         Some(buf) => buf.set_current(),
         None => exec("enew"),
+    }
+}
+
+fn is_float(win: Window) -> bool {
+    win.var::<bool>(FLOAT_VAR).unwrap_or(false)
+}
+
+fn float_title(dir: &Path) -> String {
+    let shown: String = call_function(
+        "fnamemodify",
+        [dir.to_string_lossy().into_owned().into(), ":~".into()],
+    )
+    .unwrap_or_else(|_| dir.to_string_lossy().into_owned());
+    format!(" {shown} ")
+}
+
+/// `dir`をfloatで開く。今のファイルがその中にあれば、そこにカーソルを置く。
+fn open_float(dir: &Path) -> Result<()> {
+    let origin = Window::current();
+    if is_float(origin) {
+        return open_dir(dir, None);
+    }
+    let name = Buffer::current().name()?;
+    let focus = (!name.is_empty() && !name.starts_with(SCHEME))
+        .then(|| absolute(&name).ok())
+        .flatten()
+        .filter(|path| path.parent() == Some(dir))
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+    let columns: i64 = get_option("columns", Scope::Default)?;
+    let lines: i64 = get_option("lines", Scope::Default)?;
+    let cmdheight: i64 = get_option("cmdheight", Scope::Default)?;
+    // 枠の2行・2列を除いた大きさ。
+    let width = (columns - 2 * FLOAT_PADDING - 2).clamp(1, FLOAT_MAX_WIDTH);
+    let height = (lines - cmdheight - 2 * FLOAT_PADDING - 2).max(1);
+    let scratch = Buffer::create(false, true)?;
+    set_option("bufhidden", "wipe", Scope::Buf(scratch))?;
+    let win = Window::open(
+        scratch,
+        true,
+        dict([
+            ("relative", "editor".into()),
+            ("row", ((lines - cmdheight - height) / 2 - 1).max(0).into()),
+            ("col", ((columns - width) / 2 - 1).max(0).into()),
+            ("width", width.into()),
+            ("height", height.into()),
+            ("border", "rounded".into()),
+            ("title", float_title(dir).into()),
+            ("title_pos", "center".into()),
+        ]),
+    )?;
+    win.set_var(FLOAT_VAR, true)?;
+    win.set_var(ORIGIN_VAR, origin)?;
+    open_dir(dir, focus)
+}
+
+/// floatから他のwindowへ移ったら、floatを閉じる。WinLeaveの中では閉じられないため後で閉じる。
+fn close_float_later() {
+    let win = Window::current();
+    if !is_float(win) {
+        return;
+    }
+    let close = nvim::Function::unit(move || {
+        if win.is_valid() && Window::current() != win {
+            preview::close();
+            let _ = win.close();
+        }
+    });
+    if let Err(err) = call_function::<Value>("timer_start", [0.into(), close.into()]) {
+        echo_err(&format!("Filer: floatを閉じられません: {err}"));
     }
 }
 
