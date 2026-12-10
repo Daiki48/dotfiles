@@ -1,15 +1,12 @@
 //! PRとIssueへのコメント投稿。詳細tabの`c`で書くためのbufferを開き、`:w`で確認のうえ投稿する。
-//! 投稿は別スレッドで行い、結果をlibuvのAsyncHandleでメインスレッドへ戻す。
+//! 投稿は別スレッドで行い、結果を`nvim::spawn`でメインスレッドへ戻す。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use nvim_oxi::Result;
-use nvim_oxi::api::opts::{ExecOpts, OptionOpts};
-use nvim_oxi::api::{self, Buffer};
-use nvim_oxi::libuv::AsyncHandle;
+use crate::nvim::{self, Buffer, Result, Scope, call_function, echo, echo_err, set_option};
 
 use super::github;
 
@@ -50,7 +47,7 @@ type Message = (i32, std::result::Result<String, String>);
 struct Runtime {
     sender: Sender<Message>,
     receiver: Receiver<Message>,
-    wake: AsyncHandle,
+    hooks: Hooks,
 }
 
 thread_local! {
@@ -71,26 +68,18 @@ pub fn init(hooks: Hooks) -> Result<()> {
         return Ok(());
     }
     let (sender, receiver) = channel();
-    let wake = AsyncHandle::new(move || {
-        nvim_oxi::schedule(move |_| {
-            drain(hooks);
-            Ok::<_, nvim_oxi::Error>(())
-        });
-        Ok::<_, nvim_oxi::Error>(())
-    })?;
     RUNTIME.with_borrow_mut(|rt| {
         *rt = Some(Runtime {
             sender,
             receiver,
-            wake,
+            hooks,
         })
     });
     Ok(())
 }
 
 fn exec(cmd: &str) -> Result<()> {
-    api::exec2(cmd, &ExecOpts::builder().build())?;
-    Ok(())
+    nvim::exec(cmd)
 }
 
 /// 投稿する本文。末尾の空行と空白を除き、空なら`None`。
@@ -103,19 +92,18 @@ pub fn normalize(lines: &[String]) -> Option<String> {
 /// コメントを書くbufferを新しいtabに開く。同じ対象の書きかけがあれば、それを開く。
 pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
     let name = format!("harness://comment/{}/{number}", kind.path());
-    let existing = api::call_function::<_, i64>("bufnr", (name.as_str(),))?;
+    let existing = call_function::<i64>("bufnr", [name.as_str().into()])?;
     let buf = if existing > 0 {
         Buffer::from(existing as i32)
     } else {
-        let mut buf = api::create_buf(false, false)?;
+        let buf = Buffer::create(false, false)?;
         buf.set_name(&name)?;
-        let opts = OptionOpts::builder().buffer(buf.clone()).build();
+        let opts = Scope::Buf(buf);
         // `:w`を自前の投稿処理で受ける。閉じても書きかけは残す。
-        api::set_option_value("buftype", "acwrite", &opts)?;
-        api::set_option_value("bufhidden", "hide", &opts)?;
-        api::set_option_value("swapfile", false, &opts)?;
-        api::set_option_value("filetype", "markdown", &opts)?;
-        // nvim-oxiの`create_autocmd`はNeovim 0.12と構造体が合わないため、Vimscriptで登録する。
+        set_option("buftype", "acwrite", opts)?;
+        set_option("bufhidden", "hide", opts)?;
+        set_option("swapfile", false, opts)?;
+        set_option("filetype", "markdown", opts)?;
         exec(&format!(
             "autocmd BufWriteCmd <buffer={handle}> lua require('nvim_config').harness_post_comment({handle})",
             handle = buf.handle()
@@ -134,9 +122,9 @@ pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
         buf
     };
     exec("tab split")?;
-    api::set_current_buf(&buf)?;
-    api::out_write(format!(
-        "Harness: {} #{number} へのコメントを書き、:w で投稿します（投稿前に確認します）\n",
+    buf.set_current()?;
+    echo(&format!(
+        "Harness: {} #{number} へのコメントを書き、:w で投稿します（投稿前に確認します）",
         kind.name()
     ));
     Ok(())
@@ -144,12 +132,9 @@ pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
 
 /// 確認のダイアログ。`vim.fn.confirm`を経由し、「はい」なら`true`。既定は「いいえ」。
 fn confirm(message: &str) -> bool {
-    api::call_function::<_, i64>(
+    call_function::<i64>(
         "luaeval",
-        (
-            "vim.fn.confirm(_A, '&Yes\\n&No', 2)",
-            nvim_oxi::Object::from(message),
-        ),
+        ["vim.fn.confirm(_A, '&Yes\\n&No', 2)".into(), message.into()],
     )
     .is_ok_and(|choice| choice == 1)
 }
@@ -163,26 +148,23 @@ pub fn post(handle: i32) -> Result<()> {
             .filter(|d| !d.posting)
             .map(|d| (d.kind, d.number, d.cwd.clone()))
     }) else {
-        api::out_write("Harness: 投稿中です\n");
+        echo("Harness: 投稿中です");
         return Ok(());
     };
-    let lines: Vec<String> = buf
-        .get_lines(.., false)?
-        .map(|line| line.to_string_lossy().into_owned())
-        .collect();
+    let lines = buf.lines()?;
     let Some(body) = normalize(&lines) else {
-        api::err_writeln("Harness: 本文が空のため投稿しません");
+        echo_err("Harness: 本文が空のため投稿しません");
         return Ok(());
     };
     if !confirm(&format!(
         "{} #{number} にコメントを投稿しますか？",
         kind.name()
     )) {
-        api::out_write("Harness: 投稿を取りやめました（書きかけは残しています）\n");
+        echo("Harness: 投稿を取りやめました（書きかけは残しています）");
         return Ok(());
     }
-    let Some((sender, wake)) =
-        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.wake.clone())))
+    let Some((sender, hooks)) =
+        RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| (rt.sender.clone(), rt.hooks)))
     else {
         return Ok(());
     };
@@ -191,11 +173,13 @@ pub fn post(handle: i32) -> Result<()> {
             draft.posting = true;
         }
     });
-    api::out_write(format!("Harness: {} #{number} に投稿中…\n", kind.name()));
-    std::thread::spawn(move || {
-        let _ = sender.send((handle, github::post_comment(&cwd, number, &body)));
-        let _ = wake.send();
-    });
+    echo(&format!("Harness: {} #{number} に投稿中…", kind.name()));
+    nvim::spawn(
+        move || {
+            let _ = sender.send((handle, github::post_comment(&cwd, number, &body)));
+        },
+        move || drain(hooks),
+    );
     Ok(())
 }
 
@@ -219,17 +203,16 @@ fn drain(hooks: Hooks) {
             Ok(url) => {
                 let buf = Buffer::from(handle);
                 if buf.is_valid() {
-                    let opts = OptionOpts::builder().buffer(buf.clone()).build();
-                    let _ = api::set_option_value("modified", false, &opts);
+                    let _ = set_option("modified", false, Scope::Buf(buf));
                     let _ = exec(&format!("silent! bwipeout! {handle}"));
                 }
-                api::out_write(format!(
-                    "Harness: {} #{number} に投稿しました {url}\n",
+                echo(&format!(
+                    "Harness: {} #{number} に投稿しました {url}",
                     kind.name()
                 ));
                 (hooks.posted)(kind, number);
             }
-            Err(err) => api::err_writeln(&format!(
+            Err(err) => echo_err(&format!(
                 "Harness: {} #{number} に投稿できません（書きかけは残しています）: {err}",
                 kind.name()
             )),
