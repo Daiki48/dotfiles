@@ -275,6 +275,11 @@ pub fn set_var(name: &str, value: impl Into<Value>) -> Result<()> {
     api("nvim_set_var", [name.into(), value.into()])
 }
 
+/// 名前付きのnamespaceを作るか、既にあればそのidを返す。
+pub fn create_namespace(name: &str) -> Result<i64> {
+    api("nvim_create_namespace", [name.into()])
+}
+
 /// optionを設定・取得する範囲。
 #[derive(Clone, Copy)]
 pub enum Scope {
@@ -312,6 +317,7 @@ pub struct Keymap {
     noremap: bool,
     silent: bool,
     nowait: bool,
+    desc: Option<String>,
     callback: Option<Function>,
 }
 
@@ -335,6 +341,11 @@ impl Keymap {
         self
     }
 
+    pub fn desc(mut self, desc: &str) -> Self {
+        self.desc = Some(desc.to_string());
+        self
+    }
+
     pub fn callback(mut self, f: impl Fn() + 'static) -> Self {
         self.callback = Some(Function::unit(f));
         self
@@ -346,6 +357,9 @@ impl Keymap {
             ("silent".to_string(), self.silent.into()),
             ("nowait".to_string(), self.nowait.into()),
         ];
+        if let Some(desc) = &self.desc {
+            pairs.push(("desc".to_string(), desc.as_str().into()));
+        }
         if let Some(callback) = &self.callback {
             pairs.push(("callback".to_string(), callback.clone().into()));
         }
@@ -419,9 +433,22 @@ impl Buffer {
     }
 
     pub fn lines(self) -> Result<Vec<String>> {
+        self.line_range(0, -1)
+    }
+
+    /// `start`から`end`の手前までの行（0から数え、負の数は末尾から）。
+    pub fn line_range(self, start: i64, end: i64) -> Result<Vec<String>> {
         api(
             "nvim_buf_get_lines",
-            [self.into(), 0.into(), (-1).into(), false.into()],
+            [self.into(), start.into(), end.into(), false.into()],
+        )
+    }
+
+    /// namespaceのextmarkなどを全行から消す。
+    pub fn clear_namespace(self, ns: i64) -> Result<()> {
+        api(
+            "nvim_buf_clear_namespace",
+            [self.into(), ns.into(), 0.into(), (-1).into()],
         )
     }
 

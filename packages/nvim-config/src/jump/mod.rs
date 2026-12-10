@@ -5,31 +5,28 @@
 
 mod model;
 
+use crate::nvim::{
+    self, Buffer, Keymap, Result, Value, Window, call_function, create_namespace, dict, echo_err,
+    set_keymap,
+};
 use model::{Position, Selection};
-use nvim_oxi::api::opts::{ExecOpts, SetKeymapOpts};
-use nvim_oxi::api::types::Mode;
-use nvim_oxi::api::{self, Buffer, Window};
-use nvim_oxi::conversion::FromObject;
-use nvim_oxi::{Array, Dictionary, Object, Result};
 
 const PATTERN_LEN: usize = 2;
 const LABEL_HL: &str = "JumpLabel";
 const NAMESPACE: &str = "nvim_config_jump";
 
 pub fn setup() -> Result<()> {
-    // callbackの参照は1回の登録で消費されるため、モードごとにoptsを作る。
-    for mode in [Mode::Normal, Mode::Visual, Mode::OperatorPending] {
-        let opts = SetKeymapOpts::builder()
-            .noremap(true)
-            .silent(true)
-            .desc("2文字でジャンプ")
-            .callback(|()| {
-                if let Err(err) = jump() {
-                    api::err_writeln(&format!("Jump: {err}"));
-                }
-            })
-            .build();
-        api::set_keymap(mode, "s", "", &opts)?;
+    let keymap = Keymap::new()
+        .noremap()
+        .silent()
+        .desc("2文字でジャンプ")
+        .callback(|| {
+            if let Err(err) = jump() {
+                echo_err(&format!("Jump: {err}"));
+            }
+        });
+    for mode in ["n", "v", "o"] {
+        set_keymap(mode, "s", "", &keymap)?;
     }
     Ok(())
 }
@@ -39,10 +36,10 @@ fn jump() -> Result<()> {
     exec(&format!(
         "highlight default {LABEL_HL} guifg=#1e1e2e guibg=#ff79c6 gui=bold ctermfg=black ctermbg=magenta cterm=bold"
     ))?;
-    let ns = api::create_namespace(NAMESPACE);
-    let mut buf = api::get_current_buf();
-    let result = run(&mut buf, ns);
-    let _ = buf.clear_namespace(ns, ..);
+    let ns = create_namespace(NAMESPACE)?;
+    let buf = Buffer::current();
+    let result = run(buf, ns);
+    let _ = buf.clear_namespace(ns);
     let message = match &result {
         Ok(Some(message)) => *message,
         _ => "",
@@ -52,7 +49,7 @@ fn jump() -> Result<()> {
 }
 
 /// 移動しなかった理由があれば返す。
-fn run(buf: &mut Buffer, ns: u32) -> Result<Option<&'static str>> {
+fn run(buf: Buffer, ns: i64) -> Result<Option<&'static str>> {
     let mut pattern = Vec::with_capacity(PATTERN_LEN);
     while pattern.len() < PATTERN_LEN {
         prompt(&pattern)?;
@@ -62,8 +59,8 @@ fn run(buf: &mut Buffer, ns: u32) -> Result<Option<&'static str>> {
         }
     }
 
-    let mut win = api::get_current_win();
-    let (line, col) = win.get_cursor()?;
+    let win = Window::current();
+    let (line, col) = win.cursor()?;
     let cursor = Position { line, col };
     let lines = visible_lines(buf)?;
     let mut matches: Vec<Position> =
@@ -76,7 +73,7 @@ fn run(buf: &mut Buffer, ns: u32) -> Result<Option<&'static str>> {
     match matches.as_slice() {
         [] => return Ok(Some("Jump: 一致する場所がありません")),
         [only] => {
-            goto(&mut win, *only)?;
+            goto(win, *only)?;
             return Ok(None);
         }
         _ => {}
@@ -96,7 +93,7 @@ fn run(buf: &mut Buffer, ns: u32) -> Result<Option<&'static str>> {
         typed.push(c);
         match model::select(&targets, &typed) {
             Selection::Jump(p) => {
-                goto(&mut win, p)?;
+                goto(win, p)?;
                 return Ok(None);
             }
             Selection::Narrowed(rest) => shown = rest,
@@ -107,10 +104,7 @@ fn run(buf: &mut Buffer, ns: u32) -> Result<Option<&'static str>> {
 
 /// 1文字読む。Esc・制御文字・特殊キー・割り込みは`None`。
 fn read_char() -> Option<char> {
-    let key = api::call_function::<_, nvim_oxi::String>("getcharstr", Array::new())
-        .ok()?
-        .to_string_lossy()
-        .into_owned();
+    let key = call_function::<String>("getcharstr", []).ok()?;
     let mut chars = key.chars();
     match (chars.next(), chars.next()) {
         (Some(c), None) if !c.is_control() && c != char::REPLACEMENT_CHARACTER => Some(c),
@@ -127,15 +121,14 @@ fn prompt(pattern: &[char]) -> Result<()> {
     Ok(())
 }
 
-/// メッセージ欄に表示する。`api::echo`はnvim-oxi 0.6とNeovim 0.12の組み合わせで落ちるため使わない。
+/// メッセージ欄に表示する。空文字列なら表示を消す。
 fn echo(message: &str) -> Result<()> {
     exec(&format!("echo {}", quote(message)))?;
     Ok(())
 }
 
 fn exec(cmd: &str) -> Result<()> {
-    api::exec2(cmd, &ExecOpts::builder().build())?;
-    Ok(())
+    nvim::exec(cmd)
 }
 
 /// Vimscriptの単一引用符の文字列にする。
@@ -144,20 +137,18 @@ fn quote(text: &str) -> String {
 }
 
 /// 現在のウィンドウに表示されている行。閉じた折りたたみの中は除く。
-fn visible_lines(buf: &Buffer) -> Result<Vec<(usize, String)>> {
-    let top = api::call_function::<_, usize>("line", ("w0",))?;
-    let bottom = api::call_function::<_, usize>("line", ("w$",))?;
-    if top == 0 || bottom < top {
+fn visible_lines(buf: Buffer) -> Result<Vec<(usize, String)>> {
+    let top = call_function::<i64>("line", ["w0".into()])?;
+    let bottom = call_function::<i64>("line", ["w$".into()])?;
+    if top <= 0 || bottom < top {
         return Ok(Vec::new());
     }
-    let texts: Vec<String> = buf
-        .get_lines(top - 1..bottom, false)?
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
+    let texts = buf.line_range(top - 1, bottom)?;
+    let (top, bottom) = (top as usize, bottom as usize);
     let mut lines = Vec::with_capacity(texts.len());
     let mut line = top;
     while line <= bottom {
-        let fold_end = api::call_function::<_, i64>("foldclosedend", (line as i64,))?;
+        let fold_end = call_function::<i64>("foldclosedend", [line.into()])?;
         if fold_end > 0 {
             line = fold_end as usize + 1;
             continue;
@@ -170,54 +161,48 @@ fn visible_lines(buf: &Buffer) -> Result<Vec<(usize, String)>> {
 
 /// 画面に映っている位置か。`nowrap`の横スクロールや折り返しで隠れた一致を除く。
 fn on_screen(p: Position) -> bool {
-    api::call_function::<_, Dictionary>("screenpos", (0, p.line as i64, p.col as i64 + 1))
+    call_function::<Value>("screenpos", [0.into(), p.line.into(), (p.col + 1).into()])
         .ok()
-        .and_then(|pos| pos.get("row").cloned())
-        .and_then(|row| i64::from_object(row).ok())
+        .and_then(|pos| match pos.get("row") {
+            Some(Value::Int(row)) => Some(*row),
+            _ => None,
+        })
         .is_some_and(|row| row > 0)
 }
 
 fn draw(
-    buf: &mut Buffer,
-    ns: u32,
+    buf: Buffer,
+    ns: i64,
     targets: &[(Position, Vec<char>)],
     shown: &[usize],
     typed: usize,
 ) -> Result<()> {
-    buf.clear_namespace(ns, ..)?;
+    buf.clear_namespace(ns)?;
     for &i in shown {
         let (p, label) = &targets[i];
         let rest: String = label[typed..].iter().collect();
-        // nvim-oxi 0.6の`SetExtmarkOpts`はNeovim 0.12で`virt_text_pos`が効かず行末に出るため、
-        // APIを辞書の引数で直接呼ぶ。
-        let opts = Dictionary::from_iter([
-            (
-                "virt_text",
-                Object::from(Array::from_iter([Array::from_iter([
-                    rest,
-                    LABEL_HL.to_owned(),
-                ])])),
-            ),
-            ("virt_text_pos", Object::from("overlay")),
-            ("priority", Object::from(i64::from(u16::MAX))),
+        let opts = dict([
+            ("virt_text", vec![vec![rest, LABEL_HL.to_owned()]].into()),
+            ("virt_text_pos", "overlay".into()),
+            ("priority", i64::from(u16::MAX).into()),
         ]);
-        api::call_function::<_, i64>(
+        nvim::api::<i64>(
             "nvim_buf_set_extmark",
-            (
-                Object::from(buf.clone()),
-                Object::from(i64::from(ns)),
-                Object::from(p.line as i64 - 1),
-                Object::from(p.col as i64),
-                Object::from(opts),
-            ),
+            [
+                buf.into(),
+                ns.into(),
+                (p.line - 1).into(),
+                p.col.into(),
+                opts,
+            ],
         )?;
     }
     Ok(())
 }
 
 /// Normalモードではjumplistに残してから移動する。Visual・Operator-pendingは移動だけ。
-fn goto(win: &mut Window, p: Position) -> Result<()> {
-    let mode = api::call_function::<_, String>("mode", (1,))?;
+fn goto(win: Window, p: Position) -> Result<()> {
+    let mode = call_function::<String>("mode", [1.into()])?;
     if mode == "n" {
         exec("normal! m'")?;
     }
