@@ -17,7 +17,11 @@ worktree rootを1回だけ走査します。daemon、常駐監視、controller�
 - open中のpath、最近更新されたpath、走査上限超過、filesystem境界、特殊file、検証中に内容が変わった
   pathは削除しません。active判定は`y`でも上書きできません。
 - 候補内の特殊fileやGit状態の取得失敗は`RetainUnverifiable`としてその候補を保持し、
-  他の候補の探索は続けます。root全体を走査できない場合は停止します。
+  他の候補の探索は続けます。rootそのものを読めない場合は停止します。
+- root配下で権限不足により読めないdirectory（別user所有のVM領域など）は`RetainUnreadable`として表示し、
+  その配下を探索・削除せずに他の探索を続けます。権限以外の読取失敗は従来どおり停止します。
+- 探索entry数の上限を超えたrootは`SkipScanRoot`として表示し、途中までに見つけた候補も含めて
+  そのrootでは何も削除しません。他のrootの処理は続けます。
 - symlinkは辿りません。削除直前にdevice、inode、entry数、割当byte、最新mtimeを再検証します。
 - 削除候補がある場合、open pathの確認は非root実行でも`sudo lsof`を使用します。認証できない場合や、走査対象と
   重なるfilesystemを`lsof`が確認できない場合はfail closedで停止し、削除しません。
