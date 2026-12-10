@@ -8,7 +8,7 @@ pub fn setup() -> Result<()> {
     set_keymap("n", "<C-h>", "<cmd>bprevious<cr>", &quiet)?;
     set_keymap("n", "<C-q>", "<cmd>bd<cr>", &plain)?;
     set_keymap("n", "<C-a>", "<C-v>", &plain)?;
-    set_keymap("v", "<C-a>", "<C-v>", &plain)?;
+    set_keymap("x", "<C-a>", "<C-v>", &plain)?;
 
     Ok(())
 }
