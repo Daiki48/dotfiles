@@ -3,6 +3,10 @@
 //!
 //! 入力欄と一覧の2つのfloatを開く。候補の収集と絞り込みは別スレッドで行い、
 //! 入力が変わるたびに前の絞り込みを打ち切る。描画するのは一覧に収まる件数だけ。
+//!
+//! 開いた直後は挿入モードで入力する。`<Esc>`でノーマルモードへ移ると一覧の操作になり、
+//! `j`・`k`で選び、`i`・`a`で入力へ戻る。ノーマルモードの`<Esc>`・`q`で閉じる。
+//! 今どちらを操作しているかは枠の色で示す。
 
 mod files;
 mod git;
@@ -61,6 +65,8 @@ const NAMESPACE: &str = "nvim_config_finder";
 /// 複数選択の印を描くnamespace。
 const PICK_NAMESPACE: &str = "nvim_config_finder_pick";
 const MATCH_HL: &str = "FinderMatch";
+/// 操作している側（挿入モードは入力欄、ノーマルモードは一覧）の枠の色。
+const FOCUS_HL: &str = "FinderFocus";
 const FILETYPE: &str = "nvim_config_finder";
 /// 入力欄の右端に件数を出すextmarkのid。
 const STATUS_MARK: i64 = 1;
@@ -276,14 +282,16 @@ fn draw_marks() -> Result<()> {
 fn show(picker: Picker) -> Result<()> {
     close();
     // colorschemeの`:hi clear`で消えるため、開くたびに定義する。既存の定義は上書きしない。
-    api::<()>(
-        "nvim_set_hl",
-        [
-            0.into(),
-            MATCH_HL.into(),
-            dict([("default", true.into()), ("link", "Special".into())]),
-        ],
-    )?;
+    for name in [MATCH_HL, FOCUS_HL] {
+        api::<()>(
+            "nvim_set_hl",
+            [
+                0.into(),
+                name.into(),
+                dict([("default", true.into()), ("link", "Special".into())]),
+            ],
+        )?;
+    }
 
     let origin = Window::current();
     let layout = Layout::new()?;
@@ -291,11 +299,6 @@ fn show(picker: Picker) -> Result<()> {
     let list_buf = scratch_buffer()?;
     let list_win = Window::open(list_buf, false, layout.list())?;
     set_option("cursorline", true, Scope::Win(list_win))?;
-    set_option(
-        "winhighlight",
-        "Normal:NormalFloat,CursorLine:Visual",
-        Scope::Win(list_win),
-    )?;
 
     let prompt_buf = scratch_buffer()?;
     // 補完（blink.cmp）を入力欄で動かさない。
@@ -325,6 +328,9 @@ fn show(picker: Picker) -> Result<()> {
     let ready = (|| {
         set_prompt_keymaps(prompt_buf)?;
         prompt_buf.on(&["TextChangedI", "TextChanged"], refresh)?;
+        prompt_buf.on(&["InsertEnter"], || report(show_focus(false)))?;
+        prompt_buf.on(&["InsertLeave"], || report(show_focus(true)))?;
+        show_focus(false)?;
         // 一覧をクリックしたときなど、入力欄から離れたら閉じる。
         prompt_buf.on(&["WinLeave"], close)?;
         exec("startinsert")
@@ -369,6 +375,31 @@ fn show(picker: Picker) -> Result<()> {
                 },
             );
         }
+    }
+    Ok(())
+}
+
+/// 操作している側の枠に色を付ける。`list`なら一覧（ノーマルモード）、でなければ入力欄。
+fn show_focus(list: bool) -> Result<()> {
+    let Some((prompt_win, list_win)) = with_session(|s| (s.prompt_win, s.list_win)) else {
+        return Ok(());
+    };
+    let focused = format!("FloatBorder:{FOCUS_HL}");
+    let (prompt, listed) = if list {
+        ("", focused.as_str())
+    } else {
+        (focused.as_str(), "")
+    };
+    if prompt_win.is_valid() {
+        set_option("winhighlight", prompt, Scope::Win(prompt_win))?;
+    }
+    if list_win.is_valid() {
+        let value = format!("Normal:NormalFloat,CursorLine:Visual,{listed}");
+        set_option(
+            "winhighlight",
+            value.trim_end_matches(','),
+            Scope::Win(list_win),
+        )?;
     }
     Ok(())
 }
@@ -538,10 +569,13 @@ fn set_prompt_keymaps(buf: Buffer) -> Result<()> {
     };
     // 挿入モードのまま別のwindowへ移ると、挿入モードを抜けたときにそこでカーソルが
     // 1文字戻る。先に入力欄で挿入モードを抜けてから実行する。
+    // 挿入モードの`<Esc>`は割り当てず、ノーマルモードへ移って一覧を操作する。
     let plain = Keymap::new().noremap().silent().nowait();
     for (index, (lhs, finish)) in Finish::ALL.into_iter().enumerate() {
-        let rhs = format!("<Esc><Cmd>lua require('nvim_config').finder_finish({index})<CR>");
-        buf.set_keymap("i", lhs, &rhs, &plain)?;
+        if lhs != "<Esc>" {
+            let rhs = format!("<Esc><Cmd>lua require('nvim_config').finder_finish({index})<CR>");
+            buf.set_keymap("i", lhs, &rhs, &plain)?;
+        }
         let keymap = plain.clone().callback(move || finish.run());
         buf.set_keymap("n", lhs, "", &keymap)?;
     }
@@ -552,6 +586,11 @@ fn set_prompt_keymaps(buf: Buffer) -> Result<()> {
     for lhs in ["<C-p>", "<Up>"] {
         map(both, lhs, || report(select(-1)))?;
     }
+    // ノーマルモードは一覧の操作。入力へ戻るのは`i`・`a`など通常のキー。
+    map(&["n"], "j", || report(select(1)))?;
+    map(&["n"], "k", || report(select(-1)))?;
+    map(&["n"], "gg", || report(select(i64::MIN)))?;
+    map(&["n"], "G", || report(select(i64::MAX)))?;
     map(&["n"], "q", close)?;
     Ok(())
 }
