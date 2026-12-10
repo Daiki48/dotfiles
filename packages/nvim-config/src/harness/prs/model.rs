@@ -633,6 +633,8 @@ pub struct FilePair {
     pub old_path: String,
     pub before: Option<Vec<String>>,
     pub after: Option<Vec<String>>,
+    /// 変更後の内容を取り出したcommit（PRのhead）。行コメントはこのcommitに対して付ける。
+    pub head_oid: String,
 }
 
 /// `git show`で取り出した内容を行にする。NULを含むものはバイナリとして中身を出さない。

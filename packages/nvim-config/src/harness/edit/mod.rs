@@ -6,6 +6,7 @@
 pub mod create;
 pub mod discussion;
 pub mod model;
+pub mod review;
 pub mod template;
 
 use std::cell::RefCell;

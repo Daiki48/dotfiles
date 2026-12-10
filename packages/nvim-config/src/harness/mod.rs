@@ -224,6 +224,10 @@ const SESSION_HOOKS: sessions::Hooks = sessions::Hooks {
     cwd: || cwd().ok(),
 };
 
+const REVIEW_HOOKS: edit::review::Hooks = edit::review::Hooks {
+    submitted: |number| reopen(comment::Kind::Pr, number),
+};
+
 const EDIT_HOOKS: edit::Hooks = edit::Hooks { saved: reopen };
 
 const DISCUSSION_EDIT_HOOKS: edit::discussion::Hooks = edit::discussion::Hooks {
@@ -950,6 +954,12 @@ fn open_pr(view: prs::model::DetailView) -> Result<()> {
         prs::request_diff(view.source.clone(), target.clone());
     });
     buf.set_keymap("n", "<CR>", "", &keymap)?;
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        if let Ok(dir) = cwd() {
+            report(edit::review::open(number, dir, REVIEW_HOOKS));
+        }
+    });
+    buf.set_keymap("n", "r", "", &keymap)?;
     map_comment(buf, comment::Kind::Pr, number)
 }
 
@@ -973,19 +983,37 @@ fn open_pr_diff(number: u64, diff: prs::Diff) -> Result<()> {
         prs::Diff::Patch(lines) => {
             diff::show_text(&format!("harness://pr/{number}/patch"), lines, "git").map(|_| ())
         }
-        prs::Diff::File(pair) => diff::show_pair(
-            &format!("harness://pr/{number}"),
-            diff::Pane {
-                label: "base",
-                path: &pair.old_path,
-                lines: pair.before,
-            },
-            diff::Pane {
-                label: "head",
-                path: &pair.path,
-                lines: pair.after,
-            },
-        ),
+        prs::Diff::File(pair) => {
+            let (has_before, has_after) = (pair.before.is_some(), pair.after.is_some());
+            let (left, right) = diff::show_pair(
+                &format!("harness://pr/{number}"),
+                diff::Pane {
+                    label: "base",
+                    path: &pair.old_path,
+                    lines: pair.before,
+                },
+                diff::Pane {
+                    label: "head",
+                    path: &pair.path,
+                    lines: pair.after,
+                },
+            )?;
+            // 左右の`c`で行コメントを書く。GitHubではrenameでも変更後のpathに付ける。
+            use edit::review::{map_pane, model::Side};
+            if has_before {
+                map_pane(
+                    left,
+                    number,
+                    pair.path.clone(),
+                    Side::Left,
+                    pair.head_oid.clone(),
+                )?;
+            }
+            if has_after {
+                map_pane(right, number, pair.path, Side::Right, pair.head_oid)?;
+            }
+            Ok(())
+        }
     }
 }
 
