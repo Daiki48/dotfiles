@@ -241,6 +241,13 @@ pub fn open(number: u64) -> Option<Vec<String>> {
     cached
 }
 
+/// 取得済みの詳細を捨てる。書き込んだ後、次に開くときに取り直す。
+pub fn forget(number: u64) {
+    DISCUSSIONS.with_borrow_mut(|d| {
+        d.details.remove(&number);
+    });
+}
+
 /// Discussions欄の行。
 pub fn lines() -> Vec<(String, DiscussionLine)> {
     DISCUSSIONS.with_borrow(|d| {

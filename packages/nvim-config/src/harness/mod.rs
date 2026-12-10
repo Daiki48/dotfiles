@@ -183,19 +183,31 @@ const NOTIFICATION_HOOKS: notifications::Hooks = notifications::Hooks {
 };
 
 const COMMENT_HOOKS: comment::Hooks = comment::Hooks {
-    posted: |kind, number| {
-        report(match kind {
-            comment::Kind::Pr => {
-                prs::forget(number);
-                show_pr(number)
-            }
-            comment::Kind::Issue => {
-                issues::forget(number);
-                show_issue(number)
-            }
-        })
+    posted: |target, number| match target {
+        comment::Target::Item(kind) => reopen(kind, number),
+        comment::Target::Discussion => reopen_discussion(number),
     },
 };
+
+/// 書き込んだPR・Issueの詳細を取り直して開き直す。
+fn reopen(kind: comment::Kind, number: u64) {
+    report(match kind {
+        comment::Kind::Pr => {
+            prs::forget(number);
+            show_pr(number)
+        }
+        comment::Kind::Issue => {
+            issues::forget(number);
+            show_issue(number)
+        }
+    })
+}
+
+/// 書き込んだDiscussionの詳細を取り直して開き直す。
+fn reopen_discussion(number: u64) {
+    discussions::forget(number);
+    report(show_discussion(number));
+}
 
 const GIT_HOOKS: git::Hooks = git::Hooks {
     visible: harness_visible,
@@ -212,8 +224,10 @@ const SESSION_HOOKS: sessions::Hooks = sessions::Hooks {
     cwd: || cwd().ok(),
 };
 
-const EDIT_HOOKS: edit::Hooks = edit::Hooks {
-    saved: COMMENT_HOOKS.posted,
+const EDIT_HOOKS: edit::Hooks = edit::Hooks { saved: reopen };
+
+const DISCUSSION_EDIT_HOOKS: edit::discussion::Hooks = edit::discussion::Hooks {
+    saved: reopen_discussion,
 };
 
 const CREATE_HOOKS: edit::create::Hooks = edit::create::Hooks {
@@ -301,7 +315,7 @@ pub fn post_comment(buf: i64) {
 fn map_comment(buf: Buffer, kind: comment::Kind, number: u64) -> Result<()> {
     let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
         if let Ok(dir) = cwd() {
-            report(comment::open(kind, number, dir));
+            report(comment::open(comment::Target::Item(kind), number, dir));
         }
     });
     buf.set_keymap("n", "c", "", &keymap)?;
@@ -1008,8 +1022,21 @@ fn show_discussion(number: u64) -> Result<()> {
     }
 }
 
+/// Discussionの詳細をmarkdownとして新しいtabに開く。`c`でコメント、`e`で編集のbufferを開く。
 fn open_discussion(number: u64, lines: Vec<String>) -> Result<()> {
-    diff::show_text(&format!("harness://discussion/{number}"), lines, "markdown").map(|_| ())
+    let buf = diff::show_text(&format!("harness://discussion/{number}"), lines, "markdown")?;
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        if let Ok(dir) = cwd() {
+            report(comment::open(comment::Target::Discussion, number, dir));
+        }
+    });
+    buf.set_keymap("n", "c", "", &keymap)?;
+    let keymap = Keymap::new().noremap().silent().nowait().callback(move || {
+        if let Ok(dir) = cwd() {
+            report(edit::discussion::open(number, dir, DISCUSSION_EDIT_HOOKS));
+        }
+    });
+    buf.set_keymap("n", "e", "", &keymap)
 }
 
 /// 通知の対象の詳細を開く。ハーネスを開いたリポジトリのPR・Issueだけ開ける。

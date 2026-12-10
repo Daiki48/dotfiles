@@ -4,6 +4,7 @@
 //! 取得と反映は別スレッドで行い、結果を`nvim::spawn`でメインスレッドへ戻す。
 
 pub mod create;
+pub mod discussion;
 pub mod model;
 pub mod template;
 
@@ -177,13 +178,13 @@ fn map_choose(buf: Buffer, cwd: PathBuf) -> Result<()> {
     buf.set_keymap("n", "<CR>", "", &keymap)
 }
 
-/// `<CR>`: ラベル・担当・マイルストーンの行なら、候補から選ぶ。それ以外は通常の`<CR>`。
+/// `<CR>`: ラベル・担当・マイルストーン・カテゴリの行なら、候補から選ぶ。それ以外は通常の`<CR>`。
 fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
     let buf = Buffer::from(handle);
     let lines = buf.lines()?;
     let (line, _) = Window::current().cursor()?;
     let key = model::key_at(&lines, line.saturating_sub(1));
-    let Some(key @ (Key::Labels | Key::Assignees | Key::Milestone)) = key else {
+    let Some(key @ (Key::Labels | Key::Assignees | Key::Milestone | Key::Category)) = key else {
         return call_function("feedkeys", ["\r".into(), "n".into()]);
     };
     let current = lines[line - 1]
@@ -212,6 +213,21 @@ fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
                 ".[].login",
             ],
         ),
+        Key::Category => (
+            "Category",
+            vec![
+                "api",
+                "graphql",
+                "-f",
+                CATEGORY_QUERY,
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "--jq",
+                ".data.repository.discussionCategories.nodes[].name",
+            ],
+        ),
         _ => (
             "Milestone",
             vec![
@@ -225,6 +241,7 @@ fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
     };
     let args: Vec<String> = args.into_iter().map(str::to_string).collect();
     let milestone = key == Key::Milestone;
+    let single = milestone || key == Key::Category;
     let collect = Box::new(move || {
         let output = github::gh(&cwd, &args, None)?;
         let mut values: Vec<String> = output
@@ -239,7 +256,7 @@ fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
         }
         Ok(values)
     });
-    let pick = if milestone {
+    let pick = if single {
         Pick::One(Box::new(move |value| {
             set(if value == "-" { String::new() } else { value })
         }))
@@ -251,6 +268,9 @@ fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
     };
     finder::pick(title, collect, pick)
 }
+
+/// カテゴリの候補を取るquery（`-f`の値）。
+const CATEGORY_QUERY: &str = "query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { discussionCategories(first: 100) { nodes { name } } } }";
 
 /// frontmatterの`key`の行を書き換える。
 fn replace_field(handle: i32, key: Key, value: &str) -> Result<()> {

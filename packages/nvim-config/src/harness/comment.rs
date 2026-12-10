@@ -1,4 +1,4 @@
-//! PRとIssueへのコメント投稿。詳細tabの`c`で書くためのbufferを開き、`:w`で確認のうえ投稿する。
+//! PR・Issue・Discussionへのコメント投稿。詳細tabの`c`で書くためのbufferを開き、`:w`で確認のうえ投稿する。
 //! 投稿は別スレッドで行い、結果を`nvim::spawn`でメインスレッドへ戻す。
 
 use std::cell::RefCell;
@@ -33,9 +33,32 @@ impl Kind {
     }
 }
 
+/// コメントを投稿する先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Item(Kind),
+    Discussion,
+}
+
+impl Target {
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Item(kind) => kind.name(),
+            Target::Discussion => "Discussion",
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Target::Item(kind) => kind.path(),
+            Target::Discussion => "discussion",
+        }
+    }
+}
+
 /// 書きかけのコメント。
 struct Draft {
-    kind: Kind,
+    target: Target,
     number: u64,
     cwd: PathBuf,
     /// 投稿中。二重に投稿しないよう、結果が届くまで`:w`を受け付けない。
@@ -60,7 +83,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub struct Hooks {
     /// 投稿できたとき。詳細を取り直して開き直す。
-    pub posted: fn(Kind, u64),
+    pub posted: fn(Target, u64),
 }
 
 pub fn init(hooks: Hooks) -> Result<()> {
@@ -90,8 +113,8 @@ pub fn normalize(lines: &[String]) -> Option<String> {
 }
 
 /// コメントを書くbufferを新しいtabに開く。同じ対象の書きかけがあれば、それを開く。
-pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
-    let name = format!("harness://comment/{}/{number}", kind.path());
+pub fn open(target: Target, number: u64, cwd: PathBuf) -> Result<()> {
+    let name = format!("harness://comment/{}/{number}", target.path());
     let existing = call_function::<i64>("bufnr", [name.as_str().into()])?;
     let buf = if existing > 0 {
         Buffer::from(existing as i32)
@@ -112,7 +135,7 @@ pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
             drafts.insert(
                 buf.handle(),
                 Draft {
-                    kind,
+                    target,
                     number,
                     cwd,
                     posting: false,
@@ -125,7 +148,7 @@ pub fn open(kind: Kind, number: u64, cwd: PathBuf) -> Result<()> {
     buf.set_current()?;
     echo(&format!(
         "Harness: {} #{number} へのコメントを書き、:w で投稿します（投稿前に確認します）",
-        kind.name()
+        target.name()
     ));
     Ok(())
 }
@@ -142,11 +165,11 @@ pub fn confirm(message: &str) -> bool {
 /// `:w`で呼ばれる。本文を確かめ、確認のうえ別スレッドで投稿する。
 pub fn post(handle: i32) -> Result<()> {
     let buf = Buffer::from(handle);
-    let Some((kind, number, cwd)) = DRAFTS.with_borrow(|drafts| {
+    let Some((target, number, cwd)) = DRAFTS.with_borrow(|drafts| {
         drafts
             .get(&handle)
             .filter(|d| !d.posting)
-            .map(|d| (d.kind, d.number, d.cwd.clone()))
+            .map(|d| (d.target, d.number, d.cwd.clone()))
     }) else {
         echo("Harness: 投稿中です");
         return Ok(());
@@ -158,7 +181,7 @@ pub fn post(handle: i32) -> Result<()> {
     };
     if !confirm(&format!(
         "{} #{number} にコメントを投稿しますか？",
-        kind.name()
+        target.name()
     )) {
         echo("Harness: 投稿を取りやめました（書きかけは残しています）");
         return Ok(());
@@ -173,10 +196,14 @@ pub fn post(handle: i32) -> Result<()> {
             draft.posting = true;
         }
     });
-    echo(&format!("Harness: {} #{number} に投稿中…", kind.name()));
+    echo(&format!("Harness: {} #{number} に投稿中…", target.name()));
     nvim::spawn(
         move || {
-            let _ = sender.send((handle, github::post_comment(&cwd, number, &body)));
+            let result = match target {
+                Target::Item(_) => github::post_comment(&cwd, number, &body),
+                Target::Discussion => super::edit::discussion::post_comment(&cwd, number, &body),
+            };
+            let _ = sender.send((handle, result));
         },
         move || drain(hooks),
     );
@@ -190,11 +217,11 @@ fn drain(hooks: Hooks) {
             .unwrap_or_default()
     });
     for (handle, result) in messages {
-        let Some((kind, number)) = DRAFTS.with_borrow_mut(|drafts| match &result {
-            Ok(_) => drafts.remove(&handle).map(|d| (d.kind, d.number)),
+        let Some((target, number)) = DRAFTS.with_borrow_mut(|drafts| match &result {
+            Ok(_) => drafts.remove(&handle).map(|d| (d.target, d.number)),
             Err(_) => drafts.get_mut(&handle).map(|d| {
                 d.posting = false;
-                (d.kind, d.number)
+                (d.target, d.number)
             }),
         }) else {
             continue;
@@ -208,13 +235,13 @@ fn drain(hooks: Hooks) {
                 }
                 echo(&format!(
                     "Harness: {} #{number} に投稿しました {url}",
-                    kind.name()
+                    target.name()
                 ));
-                (hooks.posted)(kind, number);
+                (hooks.posted)(target, number);
             }
             Err(err) => echo_err(&format!(
                 "Harness: {} #{number} に投稿できません（書きかけは残しています）: {err}",
-                kind.name()
+                target.name()
             )),
         }
     }

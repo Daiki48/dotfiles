@@ -45,7 +45,7 @@ pub fn render(kind: Kind, new: &New) -> Vec<String> {
                 Key::Labels => new.labels.join(", "),
                 Key::Assignees => new.assignees.join(", "),
                 Key::Milestone => new.milestone.clone().unwrap_or_default(),
-                Key::State => String::new(),
+                Key::State | Key::Category => String::new(),
             };
             (key, value)
         })
