@@ -1,6 +1,7 @@
 use nvim_oxi::{Dictionary, Function, Object, Result};
 
 mod harness;
+mod jump;
 mod keymaps;
 mod options;
 mod terminal;
@@ -12,6 +13,7 @@ fn nvim_config() -> Result<Dictionary> {
         options::setup()?;
         terminal::setup()?;
         harness::setup()?;
+        jump::setup()?;
         Ok(())
     };
     Ok(Dictionary::from_iter([
