@@ -12,6 +12,7 @@ pub(crate) mod reply_language;
 mod ruleset;
 pub(crate) mod runner_storage;
 pub(crate) mod task;
+pub(crate) mod trash;
 pub(crate) mod trust;
 mod workflow_policy;
 pub(crate) mod worktree;

@@ -47,6 +47,7 @@
       "Bash(cp *)",
       "Bash(mv *)",
       "Bash(touch *)",
+      "Bash(codex-trash put *)",
       "WebSearch",
       "Edit",
       "Write",
@@ -55,6 +56,7 @@
     ],
     "ask": [
       "Bash(rm -rf *)",
+      "Bash(codex-trash empty*)",
       "Bash(git reset --hard *)",
       "Bash(git clean *)"
     ],

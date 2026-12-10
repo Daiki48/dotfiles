@@ -92,6 +92,8 @@ fn merge_settings(current: &mut Value, template: &Value) -> Result<()> {
     // GitHub操作をghへ揃える拒否ruleと、auto modeの信頼範囲は不足分だけ追加する。
     for (path, items) in [
         (&["permissions", "deny"][..], json!(MANAGED_DENY)),
+        (&["permissions", "allow"], json!(MANAGED_ALLOW)),
+        (&["permissions", "ask"], json!(MANAGED_ASK)),
         (
             &["autoMode", "environment"],
             template["autoMode"]["environment"].clone(),
@@ -122,6 +124,10 @@ fn merge_settings(current: &mut Value, template: &Value) -> Result<()> {
 
 /// 全repositoryで共通に拒否するtool。GitHub APIはghから操作する。
 const MANAGED_DENY: &[&str] = &["WebFetch(domain:api.github.com)"];
+/// 削除の代わりにゴミ箱へ退避する操作は、確認を待たずに進める。
+const MANAGED_ALLOW: &[&str] = &["Bash(codex-trash put *)"];
+/// ゴミ箱の物理削除は、人が確かめてから行う。
+const MANAGED_ASK: &[&str] = &["Bash(codex-trash empty*)"];
 
 fn install_settings(directory: &Path) -> Result<()> {
     let relative = ".claude/settings.json";
@@ -261,6 +267,14 @@ mod tests {
         assert_eq!(
             result["permissions"]["deny"],
             json!(["Bash(example)", "WebFetch(domain:api.github.com)"])
+        );
+        assert_eq!(
+            result["permissions"]["allow"],
+            json!(["Bash(codex-trash put *)"])
+        );
+        assert_eq!(
+            result["permissions"]["ask"],
+            json!(["Bash(codex-trash empty*)"])
         );
         assert_eq!(result["attribution"], json!({"commit":"","pr":""}));
         assert_eq!(result["language"], "japanese");

@@ -537,9 +537,8 @@ finishの最後に、管理root内の対象worktreeだけをcleanupできます�
 この証明を満たしたmanaged cleanupだけが、自律的なworktree・対応branch削除の例外です。証明が
 一つでも不足する、対象がdirty、未merge、未push、別taskと競合する、または判定不能な場合は対象を
 容量・件数・経過日数に関係なく保持し、activeなworktreeの作業を制限しません。管理root外や任意の
-ファイル・directory・branchの削除は従来どおりDaikiの確認を得て、
-プロジェクト直下の`.codex-trash/<timestamp>/`へ退避してから扱います。直接`rm`や直接GitHub API
-削除で代替してはいけません。
+ファイル・directoryは`codex-trash put --reason <理由> <path>...`で退避し（物理削除はDaikiが行う）、
+branchの削除はDaikiの確認を得ます。直接`rm`や直接GitHub API削除で代替してはいけません。
 
 cleanupは5分のdeadline付きrepository-wide lifecycle lockとtask単位のmanifest/stateを使う再開可能な
 state machineです。lock取得待ちもdeadlineへ含め、競合processが停止していても無期限には待ちません。

@@ -16,4 +16,6 @@ prefix_rule(pattern=["codex-delivery"], decision="allow", justification="任意�
 prefix_rule(pattern=["codex-discussions"], decision="allow", justification="current repositoryのDiscussionsを検証する専用helper")
 prefix_rule(pattern=["git", "reset", "--hard"], decision="prompt", justification="未commitの変更を失うため確認する")
 prefix_rule(pattern=["git", "clean"], decision="prompt", justification="未追跡fileを復元できないため確認する")
-prefix_rule(pattern=[["rm", "rmdir", "unlink", "shred"]], decision="prompt", justification="任意の削除は確認し、可能なら.codex-trashへ退避する")
+prefix_rule(pattern=[["rm", "rmdir", "unlink", "shred"]], decision="prompt", justification="削除せずcodex-trash putで退避する。物理削除はDaikiが行う")
+prefix_rule(pattern=["codex-trash", ["put", "list", "restore"]], decision="allow", justification="削除せずゴミ箱へ退避・一覧・復元する（物理削除しない）")
+prefix_rule(pattern=["codex-trash", "empty"], decision="prompt", justification="ゴミ箱の物理削除はDaikiが確かめてから行う")

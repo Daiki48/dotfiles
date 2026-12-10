@@ -64,8 +64,8 @@ cargo run -- [--distro <ubuntu|fedora>] <command> [command options]
 | `zellij` | Install Zellij. Ubuntu: `cargo install zellij`. Fedora: `dnf install zellij`. Symlinks `~/.config/zellij`. | yes |
 | `tmux` | Install tmux via apt/dnf, clone [TPM](https://github.com/tmux-plugins/tpm) (Tmux Plugin Manager) into `~/.config/tmux/plugins/tpm`, and symlink `~/.config/tmux/tmux.conf`. After setup, press `Ctrl+g` then `I` (capital i) inside tmux to install plugins. | yes |
 | `mise [TOOL@VERSION]...` | Install mise from its recommended apt/dnf repository. Optional tool arguments are installed and recorded in the global mise config; with no arguments, only mise itself is installed. Shell activation is provided by the managed `.zshrc`. | yes |
-| `claude` | Run after `codex` to reuse the installed helpers and shared instructions. Installs Claude Code when needed, links skills and agents, merges the instruction, attribution, hooks (guard, completion and Japanese reply), `api.github.com` deny rule and auto mode trust entries into existing personal settings, and installs the shared Git global hooks. | no |
-| `codex` | Require a trusted Codex CLI at `~/.local/bin/codex`, symlink shared instructions, safety rules, Skills, and the generic disk-cleanup policy, then release-build and atomically install the Rust Git/GitHub hook plus `codex-worktree`, `codex-delivery`, `codex-task`, `codex-discussions`, and `runner-storage-cleanup` multi-call helpers. The setup preflights every managed destination before mutation and idempotently migrates local Codex config; it never executes `codex`, `cargo`, or `npm` from `PATH`. Machine-local trust and TUI settings are preserved. | no |
+| `claude` | Run after `codex` to reuse the installed helpers and shared instructions. Installs Claude Code when needed, links skills and agents, merges the instruction, attribution, hooks (guard, completion and Japanese reply), `api.github.com` deny rule, the `codex-trash put` allow and `codex-trash empty` ask rules, and auto mode trust entries into existing personal settings, and installs the shared Git global hooks. | no |
+| `codex` | Require a trusted Codex CLI at `~/.local/bin/codex`, symlink shared instructions, safety rules, Skills, and the generic disk-cleanup policy, then release-build and atomically install the Rust Git/GitHub hook plus `codex-worktree`, `codex-delivery`, `codex-task`, `codex-trash`, `codex-discussions`, and `runner-storage-cleanup` multi-call helpers. The setup preflights every managed destination before mutation and idempotently migrates local Codex config; it never executes `codex`, `cargo`, or `npm` from `PATH`. Machine-local trust and TUI settings are preserved. | no |
 | `clean-disk [--dry-run]` | Inspect configured development roots, remove old inactive rebuildable Rust caches, ask `y/N` before deleting expired trash, and invoke explicitly registered project-owned runner cleanup adapters. Active or technically unverified paths are never overrideable. | no |
 | `antigravity` | Run after `codex`. Require an installed Antigravity CLI (`agy`), symlink `~/.gemini/GEMINI.md` and the shared `~/.gemini/AGENTS.md`, register the shared guard in `~/.gemini/config/hooks.json` (other hooks are kept), and install the shared Git global hooks. Refuse conflicting destinations. Run from the normal dotfiles checkout after merging. | no |
 
@@ -143,8 +143,13 @@ rollout budget tracker because its shared token limit stops turns at exhaustion.
 
 The managed Stop hook no longer prevents a session from ending; it only records task hand-offs so
 an unfinished task can be resumed with the same Task ID. `codex-delivery` receipts and gates are
-optional tools: agents may merge with `gh pr merge` after checks pass. Arbitrary deletions are
-moved to `.codex-trash/<timestamp>/` after confirmation and never staged or deleted automatically.
+optional tools: agents may merge with `gh pr merge` after checks pass. Instead of `rm`, agents
+move files with `codex-trash put --reason <reason> <path>...` without waiting for confirmation:
+paths inside a repository go to its main checkout's `.codex-trash/` (ignored through
+`info/exclude`), other paths to `$XDG_DATA_HOME/codex-trash/`. `codex-trash list` shows what was
+moved and `codex-trash restore <id>` puts it back. Only the user runs
+`codex-trash empty --yes (--all | <id>...)`, which is the physical deletion. Git metadata, bare
+repositories, and directories containing worktrees or submodules are refused.
 
 New delivery receipts do not require machine-audit comments on a PR. Codex must not post schema
 JSON, fingerprint chains, digests, or internal round logs to Issues or PRs; only human-readable

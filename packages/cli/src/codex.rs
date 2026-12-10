@@ -50,6 +50,7 @@ const MANAGED_BINARY_DESTINATIONS: &[&str] = &[
     ".local/bin/codex-delivery",
     ".local/bin/codex-discussions",
     ".local/bin/codex-task",
+    ".local/bin/codex-trash",
     ".local/bin/codex-gasostudy-control-plane",
     ".local/bin/runner-storage-cleanup",
 ];
@@ -171,8 +172,11 @@ fn preflight_task_path(home: &Path, paths: &OsStr) -> Result<()> {
         if directory == expected {
             return Ok(());
         }
-        if fs::symlink_metadata(directory.join("codex-task")).is_ok() {
-            anyhow::bail!("PATH上の別のcodex-taskがmanaged helperより優先されています");
+        // 確認なしで許可しているhelperを、別のcommandに横取りさせない。
+        for name in ["codex-task", "codex-trash"] {
+            if fs::symlink_metadata(directory.join(name)).is_ok() {
+                anyhow::bail!("PATH上の別の{name}がmanaged helperより優先されています");
+            }
         }
     }
     anyhow::bail!("managed helper directoryをPATHへ追加してください");
@@ -4396,6 +4400,7 @@ mod tests {
                 ".local/bin/codex-delivery",
                 ".local/bin/codex-discussions",
                 ".local/bin/codex-task",
+                ".local/bin/codex-trash",
                 ".local/bin/codex-gasostudy-control-plane",
                 ".local/bin/runner-storage-cleanup",
             ]
@@ -4411,6 +4416,9 @@ mod tests {
         fs::create_dir(&home).unwrap();
         let paths = std::env::join_paths([early.clone(), home.join(".local/bin")]).unwrap();
         assert!(super::preflight_task_path(&home, &paths).is_ok());
+        fs::write(early.join("codex-trash"), "unknown binary").unwrap();
+        assert!(super::preflight_task_path(&home, &paths).is_err());
+        fs::remove_file(early.join("codex-trash")).unwrap();
         fs::write(early.join("codex-task"), "unknown binary").unwrap();
         assert!(super::preflight_task_path(&home, &paths).is_err());
     }
