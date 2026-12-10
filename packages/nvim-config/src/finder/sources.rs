@@ -10,6 +10,7 @@ use crate::nvim::{Buffer, Error, Result, Value, api, call_function, dict};
 
 use super::files;
 use super::git;
+use super::github::{self, Topic};
 use super::grep::{self, Found, Mode};
 use super::item::{Action, Item, display_path, git_root, tilde};
 use super::lsp;
@@ -79,10 +80,13 @@ pub enum Kind {
     LspTypeDefinitions,
     LspSymbols,
     LspWorkspaceSymbols,
+    GithubIssues,
+    GithubPrs,
+    GithubDiscussions,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 25] = [
+    pub const ALL: [Kind; 28] = [
         Kind::Files,
         Kind::Smart,
         Kind::Recent,
@@ -108,6 +112,9 @@ impl Kind {
         Kind::LspTypeDefinitions,
         Kind::LspSymbols,
         Kind::LspWorkspaceSymbols,
+        Kind::GithubIssues,
+        Kind::GithubPrs,
+        Kind::GithubDiscussions,
     ];
 
     pub fn name(self) -> &'static str {
@@ -137,6 +144,9 @@ impl Kind {
             Kind::LspTypeDefinitions => "lsp_type_definitions",
             Kind::LspSymbols => "lsp_symbols",
             Kind::LspWorkspaceSymbols => "lsp_workspace_symbols",
+            Kind::GithubIssues => "gh_issues",
+            Kind::GithubPrs => "gh_prs",
+            Kind::GithubDiscussions => "gh_discussions",
         }
     }
 
@@ -292,6 +302,17 @@ pub fn build(kind: Kind) -> Result<Picker> {
             let title = format!("Git Log: {}", display_path(&file, &root, None));
             let gather = Gather::Background(Box::new(move || git::log(&root, Some(&file))));
             (title, gather)
+        }
+        Kind::GithubIssues | Kind::GithubPrs | Kind::GithubDiscussions => {
+            let topic = match kind {
+                Kind::GithubIssues => Topic::Issues,
+                Kind::GithubPrs => Topic::Prs,
+                _ => Topic::Discussions,
+            };
+            (
+                topic.title().to_string(),
+                Gather::Live(github::live(topic, cwd)),
+            )
         }
         Kind::LspWorkspaceSymbols => return lsp::workspace_symbols(Buffer::current().handle()),
         // 位置についての要求は`lsp::request`で送り、結果が届いてから開く。

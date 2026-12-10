@@ -6,6 +6,7 @@
 
 mod files;
 mod git;
+mod github;
 mod grep;
 mod item;
 mod lsp;
@@ -25,7 +26,7 @@ use item::{Action, Item};
 use sources::{Gather, Kind, LiveSearch, Picker, Remote};
 
 /// 起動するキーと、開くpicker。
-const KEYMAPS: [(&str, Kind); 25] = [
+const KEYMAPS: [(&str, Kind); 28] = [
     (";sf", Kind::Files),
     (";sm", Kind::Smart),
     (";sh", Kind::Recent),
@@ -51,6 +52,9 @@ const KEYMAPS: [(&str, Kind); 25] = [
     (";lt", Kind::LspTypeDefinitions),
     (";ls", Kind::LspSymbols),
     (";lw", Kind::LspWorkspaceSymbols),
+    (";hi", Kind::GithubIssues),
+    (";hp", Kind::GithubPrs),
+    (";hd", Kind::GithubDiscussions),
 ];
 
 const NAMESPACE: &str = "nvim_config_finder";
@@ -697,6 +701,7 @@ fn perform(action: Action, how: Open) -> Result<()> {
             lsp::resolve(id, Some(index));
             Ok(())
         }
+        Action::GitHub(item) => crate::harness::open_github(item),
         Action::None => Ok(()),
     }
 }

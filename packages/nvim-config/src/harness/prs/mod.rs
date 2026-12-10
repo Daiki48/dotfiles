@@ -118,16 +118,23 @@ where
     );
 }
 
-/// 一覧を取り直す。前回の取得が終わっていなければ何もしない。
-pub fn refresh(cwd: PathBuf) {
-    let etag = PRS.with_borrow_mut(|prs| {
+/// 対象のリポジトリ（cwd）を切り替える。変わったら一覧と詳細を捨てる。
+pub fn use_cwd(cwd: PathBuf) {
+    PRS.with_borrow_mut(|prs| {
         if prs.cwd != cwd {
             *prs = Prs {
-                cwd: cwd.clone(),
+                cwd,
                 list_cache: std::mem::take(&mut prs.list_cache),
                 ..Prs::default()
             };
         }
+    });
+}
+
+/// 一覧を取り直す。前回の取得が終わっていなければ何もしない。
+pub fn refresh(cwd: PathBuf) {
+    use_cwd(cwd.clone());
+    let etag = PRS.with_borrow_mut(|prs| {
         if prs.list_inflight {
             return None;
         }

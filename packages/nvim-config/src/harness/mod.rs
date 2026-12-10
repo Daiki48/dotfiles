@@ -29,7 +29,18 @@ use issues::model::IssueLine;
 use notifications::model::{NotificationLine, Target};
 use prs::model::PrLine;
 
+pub use ci::now;
+pub use prs::model::{ago, sanitize};
+
 const BUFFER_NAME: &str = "harness://agents";
+
+/// ハーネスの外（ファインダー）から開く、今のリポジトリのIssue・PR・Discussion。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubItem {
+    Issue(u64),
+    Pr(u64),
+    Discussion(u64),
+}
 
 /// 行ごとの操作。
 #[derive(Debug, Clone)]
@@ -220,6 +231,33 @@ pub fn setup() -> Result<()> {
          autocmd TermOpen,BufWinEnter * lua require('nvim_config').harness_winbar_attach()\n\
          augroup END",
     )
+}
+
+/// `item`の詳細を開く。ハーネスを開いていなくても、今のcwdのリポジトリから取得する。
+/// 未取得なら取得を始め、届いたときに新しいtabで開く。
+pub fn open_github(item: GithubItem) -> Result<()> {
+    prs::init(PR_HOOKS)?;
+    issues::init(ISSUE_HOOKS)?;
+    comment::init(COMMENT_HOOKS)?;
+    discussions::init(DISCUSSION_HOOKS)?;
+    let dir = cwd()?;
+    match item {
+        GithubItem::Issue(number) => {
+            issues::use_cwd(dir);
+            echo(&format!("Harness: Issue #{number} を開いています…"));
+            show_issue(number)
+        }
+        GithubItem::Pr(number) => {
+            prs::use_cwd(dir);
+            echo(&format!("Harness: PR #{number} を開いています…"));
+            show_pr(number)
+        }
+        GithubItem::Discussion(number) => {
+            discussions::use_cwd(dir);
+            echo(&format!("Harness: Discussion #{number} を開いています…"));
+            show_discussion(number)
+        }
+    }
 }
 
 /// コメントを書くbufferの`:w`から呼ばれる。
