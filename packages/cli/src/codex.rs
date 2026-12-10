@@ -3486,7 +3486,87 @@ fn archive_retired_profiles(codex_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn archive_legacy_python_hook(path: &Path, expected_hash: &str) -> Result<bool> {
+// 初期のPython installerは、hookをdotfiles内のsourceへのsymlinkとして配置した。
+// Rust移行でそのsourceは削除されたため、参照先が消えた完全一致のsymlinkだけを
+// 旧配置と認める。別の参照先、参照先が残るもの、hash stateを伴うものは拒否する。
+fn is_retired_legacy_hook_symlink(
+    path: &Path,
+    metadata: &fs::Metadata,
+    retired_source: &Path,
+) -> Result<bool> {
+    if !metadata.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if metadata.uid() != current_uid() {
+        anyhow::bail!(
+            "Legacy hook symlink must be owned by the current user: {}",
+            path.display()
+        );
+    }
+    let target = fs::read_link(path)
+        .with_context(|| format!("Failed to read legacy hook symlink {}", path.display()))?;
+    if target != retired_source {
+        anyhow::bail!(
+            "Legacy hook symlink points to an unexpected target: {} -> {} (expected {}; run setup from the dotfiles checkout it was installed from)",
+            path.display(),
+            target.display(),
+            retired_source.display()
+        );
+    }
+    match fs::symlink_metadata(retired_source) {
+        Ok(_) => anyhow::bail!(
+            "Legacy hook symlink target still exists: {}",
+            retired_source.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to inspect legacy hook symlink target {}",
+                    retired_source.display()
+                )
+            });
+        }
+    }
+    let state = managed_hook_state_path(path);
+    match fs::symlink_metadata(&state) {
+        Ok(_) => anyhow::bail!(
+            "Legacy hook symlink must not have managed state: {}",
+            state.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to inspect legacy hook state {}", state.display())),
+    }
+}
+
+fn legacy_hook_backup_path(path: &Path, timestamp: u128) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Legacy hook file name is not UTF-8")?;
+    let backup = path.with_file_name(format!("{file_name}.bak.rust-migration.{timestamp}"));
+    match fs::symlink_metadata(&backup) {
+        Ok(_) => anyhow::bail!("Legacy hook backup already exists: {}", backup.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(backup),
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to inspect legacy hook backup {}", backup.display())),
+    }
+}
+
+fn migration_timestamp() -> Result<u128> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("System clock is before UNIX_EPOCH")?
+        .as_nanos())
+}
+
+fn archive_legacy_python_hook(
+    path: &Path,
+    expected_hash: &str,
+    retired_source: &Path,
+) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -3495,6 +3575,23 @@ fn archive_legacy_python_hook(path: &Path, expected_hash: &str) -> Result<bool> 
                 .with_context(|| format!("Failed to inspect legacy hook {}", path.display()));
         }
     };
+    if is_retired_legacy_hook_symlink(path, &metadata, retired_source)? {
+        let backup = legacy_hook_backup_path(path, migration_timestamp()?)?;
+        rename_managed_file(path, &backup).with_context(|| {
+            format!(
+                "Failed to archive legacy hook symlink {} to {}",
+                path.display(),
+                backup.display()
+            )
+        })?;
+        sync_parent_directory(&backup)?;
+        println!(
+            "- Archived retired Python hook symlink {} to {}.",
+            path.display(),
+            backup.display()
+        );
+        return Ok(true);
+    }
     verify_current_user_regular_file(path, &metadata)?;
     let contents =
         fs::read(path).with_context(|| format!("Failed to read legacy hook {}", path.display()))?;
@@ -3522,18 +3619,8 @@ fn archive_legacy_python_hook(path: &Path, expected_hash: &str) -> Result<bool> 
         }
     };
 
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("System clock is before UNIX_EPOCH")?
-        .as_nanos();
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("Legacy hook file name is not UTF-8")?;
-    let backup = path.with_file_name(format!("{file_name}.bak.rust-migration.{timestamp}"));
-    if backup.exists() {
-        anyhow::bail!("Legacy hook backup already exists: {}", backup.display());
-    }
+    let timestamp = migration_timestamp()?;
+    let backup = legacy_hook_backup_path(path, timestamp)?;
     rename_managed_file(path, &backup).with_context(|| {
         format!(
             "Failed to archive legacy hook {} to {}",
@@ -3567,10 +3654,18 @@ fn archive_legacy_python_hook(path: &Path, expected_hash: &str) -> Result<bool> 
     Ok(true)
 }
 
-fn archive_legacy_python_hooks(codex_dir: &Path) -> Result<()> {
+fn retired_legacy_hook_source(dotfiles_path: &Path, name: &str) -> PathBuf {
+    dotfiles_path.join(".codex/hooks").join(name)
+}
+
+fn archive_legacy_python_hooks(codex_dir: &Path, dotfiles_path: &Path) -> Result<()> {
     let hooks = codex_dir.join("hooks");
     for (name, expected_hash) in LEGACY_PYTHON_HOOKS {
-        archive_legacy_python_hook(&hooks.join(name), expected_hash)?;
+        archive_legacy_python_hook(
+            &hooks.join(name),
+            expected_hash,
+            &retired_legacy_hook_source(dotfiles_path, name),
+        )?;
     }
     Ok(())
 }
@@ -3827,7 +3922,7 @@ fn preflight_config_state(codex_dir: &Path, template_path: &Path, home: &Path) -
     Ok(())
 }
 
-fn preflight_retired_state(codex_dir: &Path) -> Result<()> {
+fn preflight_retired_state(codex_dir: &Path, dotfiles_path: &Path) -> Result<()> {
     preflight_private_directory(&codex_dir.join("hooks"))?;
     for name in ["teacher.config.toml", "autonomous.config.toml"] {
         let path = codex_dir.join(name);
@@ -3852,6 +3947,13 @@ fn preflight_retired_state(codex_dir: &Path) -> Result<()> {
                     .with_context(|| format!("Failed to inspect legacy hook {}", path.display()));
             }
         };
+        if is_retired_legacy_hook_symlink(
+            &path,
+            &metadata,
+            &retired_legacy_hook_source(dotfiles_path, name),
+        )? {
+            continue;
+        }
         verify_current_user_regular_file(&path, &metadata)?;
         let contents = fs::read(&path)
             .with_context(|| format!("Failed to read legacy hook {}", path.display()))?;
@@ -4171,7 +4273,7 @@ fn preflight_setup_state(home: &Path, codex_dir: &Path, dotfiles_path: &Path) ->
         }
     }
     preflight_config_state(codex_dir, &dotfiles_path.join(CODEX_CONFIG_TEMPLATE), home)?;
-    preflight_retired_state(codex_dir)?;
+    preflight_retired_state(codex_dir, dotfiles_path)?;
     preflight_setup_transaction(codex_dir)?;
     preflight_managed_binary_paths(home)?;
     validate_absolute_path(&dotfiles_path.join("target/release"))?;
@@ -4310,7 +4412,7 @@ pub fn setup() -> Result<()> {
 
     println!("\nMigrating shared Codex settings...");
     migrate_managed_config(&codex_dir, &home)?;
-    archive_legacy_python_hooks(&codex_dir)?;
+    archive_legacy_python_hooks(&codex_dir, &dotfiles_path)?;
     let mut task_check = Command::new(home.join(".local/bin/codex-task"));
     process::clear_environment(&mut task_check);
     task_check
@@ -4362,6 +4464,8 @@ mod tests {
         trusted_user_executable, valid_release_binary_magic, validate_managed_feature_value_types,
         validate_setup_home, verify_managed_symlink, write_file_exclusive,
     };
+    #[cfg(unix)]
+    use super::{archive_legacy_python_hooks, preflight_retired_state};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -6422,7 +6526,10 @@ features.local_feature = true
         fs::write(&hook, contents).expect("write legacy hook");
         fs::write(managed_hook_state_path(&hook), &expected_hash).expect("write legacy state");
 
-        assert!(archive_legacy_python_hook(&hook, &expected_hash).expect("archive legacy hook"));
+        assert!(
+            archive_legacy_python_hook(&hook, &expected_hash, &directory.path().join("retired.py"))
+                .expect("archive legacy hook")
+        );
         assert!(!hook.exists());
         assert!(!managed_hook_state_path(&hook).exists());
         let archived = fs::read_dir(&hooks)
@@ -6439,7 +6546,14 @@ features.local_feature = true
         assert!(archived.iter().any(|name| {
             name.starts_with("block_git_write.py.managed.sha256.bak.rust-migration.")
         }));
-        assert!(!archive_legacy_python_hook(&hook, &expected_hash).expect("idempotent archive"));
+        assert!(
+            !archive_legacy_python_hook(
+                &hook,
+                &expected_hash,
+                &directory.path().join("retired.py")
+            )
+            .expect("idempotent archive")
+        );
     }
 
     #[test]
@@ -6447,11 +6561,104 @@ features.local_feature = true
         let directory = TestDirectory::new("custom-python-hook");
         let hook = directory.path().join("custom.py");
         fs::write(&hook, b"user managed contents\n").expect("write custom hook");
-        assert!(!archive_legacy_python_hook(&hook, &sha256(b"different\n")).expect("inspect"));
+        assert!(
+            !archive_legacy_python_hook(
+                &hook,
+                &sha256(b"different\n"),
+                &directory.path().join("retired.py")
+            )
+            .expect("inspect")
+        );
         assert_eq!(
             fs::read(&hook).expect("read custom hook"),
             b"user managed contents\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_legacy_hook_symlink_passes_preflight_and_is_archived() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = TestDirectory::new("legacy-hook-symlink");
+        let codex_dir = directory.path().join("codex");
+        let dotfiles = directory.path().join("dotfiles");
+        let hooks = codex_dir.join("hooks");
+        fs::create_dir_all(&hooks).expect("create hooks directory");
+        fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o700))
+            .expect("restrict codex directory");
+        fs::set_permissions(&hooks, fs::Permissions::from_mode(0o700))
+            .expect("restrict hooks directory");
+        let hook = hooks.join("block_git_write.py");
+        let installed_target = dotfiles.join(".codex/hooks/block_git_write.py");
+        symlink(&installed_target, &hook).expect("create retired symlink");
+
+        preflight_retired_state(&codex_dir, &dotfiles).expect("preflight retired symlink");
+        archive_legacy_python_hooks(&codex_dir, &dotfiles).expect("archive retired symlink");
+
+        assert!(fs::symlink_metadata(&hook).is_err());
+        let archived = fs::read_dir(&hooks)
+            .expect("read hooks directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(archived.len(), 1);
+        assert!(
+            archived[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("block_git_write.py.bak.rust-migration."))
+        );
+        assert_eq!(
+            fs::read_link(&archived[0]).expect("read archived symlink"),
+            installed_target
+        );
+        preflight_retired_state(&codex_dir, &dotfiles).expect("idempotent preflight");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_legacy_hook_symlinks_are_rejected_without_mutation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = TestDirectory::new("legacy-hook-symlink-reject");
+        let codex_dir = directory.path().join("codex");
+        let dotfiles = directory.path().join("dotfiles");
+        let hooks = codex_dir.join("hooks");
+        fs::create_dir_all(&hooks).expect("create hooks directory");
+        fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o700))
+            .expect("restrict codex directory");
+        fs::set_permissions(&hooks, fs::Permissions::from_mode(0o700))
+            .expect("restrict hooks directory");
+        let retired = dotfiles.join(".codex/hooks/block_git_write.py");
+        let hook = hooks.join("block_git_write.py");
+        let assert_rejected = |expected: &str| {
+            let preflight = preflight_retired_state(&codex_dir, &dotfiles)
+                .expect_err("preflight must reject")
+                .to_string();
+            assert!(preflight.contains(expected), "{preflight}");
+            let archive = archive_legacy_python_hooks(&codex_dir, &dotfiles)
+                .expect_err("archive must reject")
+                .to_string();
+            assert!(archive.contains(expected), "{archive}");
+            assert!(fs::symlink_metadata(&hook).is_ok());
+        };
+
+        symlink(directory.path().join("elsewhere.py"), &hook).expect("create foreign symlink");
+        assert_rejected("unexpected target");
+        fs::remove_file(&hook).expect("remove foreign symlink");
+
+        symlink("../../dotfiles/.codex/hooks/block_git_write.py", &hook)
+            .expect("create relative symlink");
+        assert_rejected("unexpected target");
+        fs::remove_file(&hook).expect("remove relative symlink");
+
+        fs::create_dir_all(retired.parent().expect("source parent")).expect("create source dir");
+        fs::write(&retired, b"still present\n").expect("write live source");
+        symlink(&retired, &hook).expect("create live symlink");
+        assert_rejected("target still exists");
+        fs::remove_file(&retired).expect("retire source");
+
+        fs::write(managed_hook_state_path(&hook), sha256(b"x")).expect("write state");
+        assert_rejected("must not have managed state");
     }
 
     #[cfg(unix)]
