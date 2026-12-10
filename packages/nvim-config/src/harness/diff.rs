@@ -146,8 +146,8 @@ pub struct Pane<'a> {
 }
 
 /// 取り出した内容どうしを新しいtabで左右に並べてdiffにする。`name`はbuffer名の接頭辞。
-/// filetypeは変更後のpathから推定する。
-pub fn show_pair(name: &str, before: Pane, after: Pane) -> Result<()> {
+/// filetypeは変更後のpathから推定する。左右のbufferを返す。
+pub fn show_pair(name: &str, before: Pane, after: Pane) -> Result<(Buffer, Buffer)> {
     let filetype = filetype_of(after.path);
     let side = |pane: Pane| {
         let label = if pane.lines.is_some() {
@@ -168,7 +168,8 @@ pub fn show_pair(name: &str, before: Pane, after: Pane) -> Result<()> {
     exec("diffthis")?;
     exec("rightbelow vsplit")?;
     right.set_current()?;
-    exec("diffthis")
+    exec("diffthis")?;
+    Ok((left, right))
 }
 
 /// commitの内容（統計とpatch）を新しいtabに表示する。

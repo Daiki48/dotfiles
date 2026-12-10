@@ -158,5 +158,6 @@ pub fn file_pair(cwd: &Path, source: &DiffSource, path: &str) -> Result<FilePair
         old_path,
         before,
         after,
+        head_oid: source.head_oid.clone(),
     })
 }

@@ -81,7 +81,8 @@ pub struct Fields {
     pub body: String,
 }
 
-/// frontmatterの項目。`Base`・`Draft`はPRの新規作成で、`Category`はDiscussionでだけ使う。
+/// frontmatterの項目。`Base`・`Draft`はPRの新規作成で、`Category`はDiscussionで、
+/// `Event`はPRのreviewでだけ使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Title,
@@ -89,18 +90,20 @@ pub enum Key {
     Base,
     Draft,
     Category,
+    Event,
     Labels,
     Assignees,
     Milestone,
 }
 
 impl Key {
-    const ALL: [Key; 8] = [
+    const ALL: [Key; 9] = [
         Key::Title,
         Key::State,
         Key::Base,
         Key::Draft,
         Key::Category,
+        Key::Event,
         Key::Labels,
         Key::Assignees,
         Key::Milestone,
@@ -122,6 +125,7 @@ impl Key {
             Key::Base => "base",
             Key::Draft => "draft",
             Key::Category => "category",
+            Key::Event => "event",
             Key::Labels => "labels",
             Key::Assignees => "assignees",
             Key::Milestone => "milestone",
@@ -194,7 +198,7 @@ pub fn value(fields: &Fields, key: Key) -> String {
         Key::Labels => fields.labels.join(", "),
         Key::Assignees => fields.assignees.join(", "),
         Key::Milestone => fields.milestone.clone().unwrap_or_default(),
-        Key::Base | Key::Draft | Key::Category => String::new(),
+        Key::Base | Key::Draft | Key::Category | Key::Event => String::new(),
     }
 }
 
