@@ -264,7 +264,7 @@ fn choose(handle: i32, cwd: PathBuf) -> Result<()> {
     } else {
         Pick::Many {
             selected: model::list(&current),
-            done: Box::new(move |values| set(values.join(", "))),
+            done: Box::new(move |values| set(model::join(&values))),
         }
     };
     finder::pick(title, collect, pick)
