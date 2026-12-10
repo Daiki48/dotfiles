@@ -58,6 +58,8 @@ const KEYMAPS: [(&str, Kind); 28] = [
 ];
 
 const NAMESPACE: &str = "nvim_config_finder";
+/// 複数選択の印を描くnamespace。
+const PICK_NAMESPACE: &str = "nvim_config_finder_pick";
 const MATCH_HL: &str = "FinderMatch";
 const FILETYPE: &str = "nvim_config_finder";
 /// 入力欄の右端に件数を出すextmarkのid。
@@ -86,6 +88,19 @@ struct Session {
     /// 一覧に表示している候補の動作。
     shown: Vec<Action>,
     selected: usize,
+    /// `pick`で開いたときの、選んだ値の受け取り先。
+    pick: Option<Pick>,
+}
+
+/// `pick`の選び方と、選んだ値の受け取り先。
+pub enum Pick {
+    /// 1つ選ぶ。
+    One(Box<dyn FnOnce(String)>),
+    /// `<Tab>`で印を切り替え、`<CR>`で印の付いた値をまとめて返す。`selected`は最初の印。
+    Many {
+        selected: Vec<String>,
+        done: Box<dyn FnOnce(Vec<String>)>,
+    },
 }
 
 thread_local! {
@@ -146,6 +161,117 @@ fn open(kind: Kind) -> Result<()> {
     show(sources::build(kind)?)
 }
 
+/// `collect`が別スレッドで集めた値から選ばせ、選んだら`pick`の受け取り先へ渡す。
+/// 選ばずに閉じたら何も渡さない。複数選択では、最初の印の値が候補になくても候補に加える。
+pub fn pick(
+    title: &str,
+    collect: Box<dyn FnOnce() -> std::result::Result<Vec<String>, String> + Send>,
+    pick: Pick,
+) -> Result<()> {
+    let marked = match &pick {
+        Pick::Many { selected, .. } => selected.clone(),
+        Pick::One(_) => Vec::new(),
+    };
+    let many = matches!(pick, Pick::Many { .. });
+    let gather = Gather::Background(Box::new(move || match collect() {
+        Ok(mut values) => {
+            for value in marked {
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+            values
+                .into_iter()
+                .map(|value| Item::new(value.clone(), Action::Pick(value)))
+                .collect()
+        }
+        Err(err) => vec![Item::new(format!("取得できません: {err}"), Action::None)],
+    }));
+    show(Picker {
+        title: title.to_string(),
+        gather,
+        choice: None,
+    })?;
+    let prompt_buf = with_session(|s| {
+        s.pick = Some(pick);
+        s.prompt_buf
+    });
+    if let (Some(buf), true) = (prompt_buf, many) {
+        let keymap = Keymap::new()
+            .noremap()
+            .silent()
+            .nowait()
+            .callback(|| report(toggle()));
+        for mode in ["i", "n"] {
+            buf.set_keymap(mode, "<Tab>", "", &keymap)?;
+        }
+    }
+    Ok(())
+}
+
+/// 複数選択で、選択中の候補の印を切り替え、次の候補へ移る。
+fn toggle() -> Result<()> {
+    with_session(|s| {
+        let Some(Action::Pick(value)) = s.shown.get(s.selected).cloned() else {
+            return;
+        };
+        if let Some(Pick::Many { selected, .. }) = &mut s.pick {
+            match selected.iter().position(|v| *v == value) {
+                Some(index) => {
+                    selected.remove(index);
+                }
+                None => selected.push(value),
+            }
+        }
+    });
+    draw_marks()?;
+    select(1)
+}
+
+/// 複数選択の印を一覧の行頭に描く。
+fn draw_marks() -> Result<()> {
+    let Some(Some((list_buf, marks))) = with_session(|s| match &s.pick {
+        Some(Pick::Many { selected, .. }) => Some((
+            s.list_buf,
+            s.shown
+                .iter()
+                .map(|action| match action {
+                    Action::Pick(value) => Some(selected.contains(value)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let ns = create_namespace(PICK_NAMESPACE)?;
+    list_buf.clear_namespace(ns)?;
+    for (line, mark) in marks.into_iter().enumerate() {
+        let Some(on) = mark else {
+            continue;
+        };
+        let (text, hl) = if on {
+            ("● ", MATCH_HL)
+        } else {
+            ("○ ", "Comment")
+        };
+        list_buf.set_extmark(
+            ns,
+            line,
+            0,
+            dict([
+                (
+                    "virt_text",
+                    Value::List(vec![Value::List(vec![text.into(), hl.into()])]),
+                ),
+                ("virt_text_pos", "inline".into()),
+            ]),
+        )?;
+    }
+    Ok(())
+}
+
 /// `picker`を開く。
 fn show(picker: Picker) -> Result<()> {
     close();
@@ -193,6 +319,7 @@ fn show(picker: Picker) -> Result<()> {
         generation: Arc::new(AtomicU64::new(0)),
         shown: Vec::new(),
         selected: 0,
+        pick: None,
     }));
 
     let ready = (|| {
@@ -591,6 +718,7 @@ fn render(rows: Vec<Row>, status: &str) -> Result<()> {
     if list_win.is_valid() {
         list_win.set_cursor(1, 0)?;
     }
+    draw_marks()?;
     set_status(prompt_buf, status)
 }
 
@@ -630,19 +758,28 @@ fn select(delta: i64) -> Result<()> {
 
 /// 選択中の候補を実行する。候補がなければ閉じるだけ。
 fn accept(how: Open) -> Result<()> {
-    let action = with_session(|s| {
+    let (action, pick) = with_session(|s| {
         let action = s.shown.get(s.selected).cloned();
         if matches!(action, Some(Action::Choice { .. })) {
             // 選んだことを返すので、閉じたときに「選ばなかった」とは返さない。
             s.choice = None;
         }
-        action
+        (action, s.pick.take())
     })
-    .flatten();
+    .unwrap_or_default();
     close();
-    match action {
-        Some(action) => perform(action, how),
-        None => Ok(()),
+    match (pick, action) {
+        (Some(Pick::Many { selected, done }), _) => {
+            done(selected);
+            Ok(())
+        }
+        (Some(Pick::One(done)), Some(Action::Pick(value))) => {
+            done(value);
+            Ok(())
+        }
+        (Some(Pick::One(_)), _) => Ok(()),
+        (None, Some(action)) => perform(action, how),
+        (None, None) => Ok(()),
     }
 }
 
@@ -702,7 +839,7 @@ fn perform(action: Action, how: Open) -> Result<()> {
             Ok(())
         }
         Action::GitHub(item) => crate::harness::open_github(item),
-        Action::None => Ok(()),
+        Action::Pick(_) | Action::None => Ok(()),
     }
 }
 

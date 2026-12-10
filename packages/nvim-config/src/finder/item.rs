@@ -90,6 +90,8 @@ pub enum Action {
     },
     /// 今のリポジトリのIssue・PR・Discussionの詳細を開く。
     GitHub(crate::harness::GithubItem),
+    /// `finder::pick`で値を選ぶ。
+    Pick(String),
     /// 何もしない（位置を持たないquickfixの行など）。
     None,
 }
