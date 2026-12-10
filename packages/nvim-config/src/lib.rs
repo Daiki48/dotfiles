@@ -1,6 +1,7 @@
 // Luaとの境界（`unsafe`）は`nvim::lua`だけに閉じ込め、それ以外では使わない。
 #![deny(unsafe_code)]
 
+mod finder;
 mod harness;
 mod jump;
 mod keymaps;
@@ -18,6 +19,7 @@ fn module() -> Result<Value> {
         terminal::setup()?;
         harness::setup()?;
         jump::setup()?;
+        finder::setup()?;
         Ok(())
     });
     Ok(dict([
