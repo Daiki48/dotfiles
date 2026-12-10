@@ -287,6 +287,8 @@ pub enum Scope {
     Default,
     /// `:setlocal`と同じ（今のwindow・buffer）。
     Local,
+    /// `:setglobal`と同じ。
+    Global,
     Buf(Buffer),
     Win(Window),
 }
@@ -296,6 +298,7 @@ impl Scope {
         match self {
             Scope::Default => dict([]),
             Scope::Local => dict([("scope", "local".into())]),
+            Scope::Global => dict([("scope", "global".into())]),
             Scope::Buf(buf) => dict([("buf", buf.into())]),
             Scope::Win(win) => dict([("win", win.into())]),
         }
@@ -375,6 +378,28 @@ pub fn set_keymap(mode: &str, lhs: &str, rhs: &str, keymap: &Keymap) -> Result<(
         "nvim_set_keymap",
         [mode.into(), lhs.into(), rhs.into(), keymap.opts()],
     )
+}
+
+/// `pattern`に合うbufferで動くautocmdを作る。`f`はNeovimが渡す引数の表（`buf`・`file`など）を
+/// 受け取る。`nested`なら、`f`の中のコマンドからもautocmdが動く。
+pub fn create_autocmd(
+    events: &[&str],
+    pattern: &str,
+    nested: bool,
+    f: impl Fn(&Value) + 'static,
+) -> Result<()> {
+    let events = Value::List(events.iter().map(|e| Value::from(*e)).collect());
+    let callback = Function::new(move |args: Vec<Value>| {
+        f(args.first().unwrap_or(&Value::Nil));
+        // trueを返すとautocmdが消えるので、何も返さない。
+        Ok::<_, Error>(())
+    });
+    let opts = dict([
+        ("pattern", pattern.into()),
+        ("nested", nested.into()),
+        ("callback", callback.into()),
+    ]);
+    api::<Value>("nvim_create_autocmd", [events, opts]).map(|_| ())
 }
 
 /// ユーザーコマンドを作る。`f`はNeovimが渡す引数の表（`args`など）を受け取る。
