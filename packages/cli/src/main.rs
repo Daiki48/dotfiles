@@ -117,6 +117,7 @@ where
         Some("codex-discussions") => Some(codex_tools::discussions::entrypoint(args)),
         Some("codex-gasostudy-control-plane") => Some(codex_tools::gasostudy::entrypoint(args)),
         Some("codex-task") => Some(codex_tools::task::entrypoint(args)),
+        Some("codex-trash") => Some(codex_tools::trash::entrypoint(args)),
         Some("runner-storage-cleanup") => Some(codex_tools::runner_storage::entrypoint(args)),
         _ => None,
     }

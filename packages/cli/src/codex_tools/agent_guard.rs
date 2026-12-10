@@ -1248,7 +1248,7 @@ fn redact(tokens: &[String]) -> String {
         .collect()
 }
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs()) as i64;
@@ -1457,7 +1457,7 @@ fn review_hook_input(agent: Agent) -> i32 {
 // Git hook（core.hooksPathから全ツール共通で実行）
 // ---------------------------------------------------------------------------
 
-fn session_agent() -> &'static str {
+pub(crate) fn session_agent() -> &'static str {
     if std::env::var_os("CLAUDECODE").is_some() {
         "claude"
     } else if std::env::var_os("CODEX_THREAD_ID").is_some() {
