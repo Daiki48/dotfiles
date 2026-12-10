@@ -16,7 +16,6 @@ return {
   require("plugins.treesitter"),
   require("plugins.nvim-ts-autotag"),
   require("plugins.codesnap"),
-  require("plugins.flash"),
   require("plugins.which-key"),
   require("plugins.blink-cmp"),
   -- require("plugins.nvim-lspconfig"),
