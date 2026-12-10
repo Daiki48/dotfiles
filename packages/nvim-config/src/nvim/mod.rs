@@ -6,6 +6,7 @@ mod lua;
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -559,7 +560,7 @@ thread_local! {
 
 /// `work`を別スレッドで実行し、終わったらメインスレッドで`done`を呼ぶ。
 /// `lua_State`はメインスレッドでしか触れないため、`work`からNeovim APIは呼べない。
-/// `work`がpanicしても`done`は呼ぶ。
+/// `work`がpanicしても、threadを作れなくても`done`は呼ぶ。
 pub fn spawn(work: impl FnOnce() + Send + 'static, done: impl FnOnce() + 'static) {
     struct MarkFinished(Arc<AtomicBool>);
     impl Drop for MarkFinished {
@@ -569,10 +570,16 @@ pub fn spawn(work: impl FnOnce() + Send + 'static, done: impl FnOnce() + 'static
     }
     let finished = Arc::new(AtomicBool::new(false));
     let mark = MarkFinished(finished.clone());
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().spawn(move || {
         let _mark = mark;
         work();
     });
+    if let Err(err) = spawned {
+        // threadを作れなければ`work`は動かないが、呼び出し元の後始末のため`done`は呼ぶ。
+        echo_err(&format!("nvim_config: threadを作れません: {err}"));
+        done();
+        return;
+    }
     JOBS.with_borrow_mut(|jobs| {
         jobs.push(Job {
             finished,
@@ -609,8 +616,11 @@ fn poll() {
         *jobs = running;
         finished
     });
+    // 1つがpanicしても、残りの`done`は呼ぶ。
     for job in finished {
-        (job.done)();
+        if catch_unwind(AssertUnwindSafe(job.done)).is_err() {
+            echo_err("nvim_config: 完了時の処理がpanicしました");
+        }
     }
     if JOBS.with_borrow(Vec::is_empty) && POLLING.get() {
         POLLER.with_borrow(|poller| {

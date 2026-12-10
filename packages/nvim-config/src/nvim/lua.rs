@@ -3,8 +3,9 @@
 //! Luaから呼ぶ形で使い、Neovim内部のC関数にはリンクしない。
 //!
 //! このファイルで守る約束:
-//! - Luaの関数は必ず`lua_pcall`で呼ぶ。Luaのエラー（longjmpやunwind）がRustのフレームを
-//!   またぐと未定義動作になるため、Rustから`lua_error`は呼ばない。
+//! - Luaの関数は必ず`lua_pcall`で呼び、Rustから`lua_error`は呼ばない。pcallの外で使う
+//!   API（表やuserdataの作成など）がエラーを送出するのはメモリ不足などに限られる。その場合も
+//!   未定義動作にならないよう、宣言は`C-unwind`にしてあり、入口の`extern "C"`でabortする。
 //! - RustからLuaへ渡す関数はpanicを捕まえ、結果を`(true, 値)`か`(false, メッセージ)`で返す。
 //!   エラーの送出はLua側のwrapper（`H.wrap`）が行う。
 //! - metamethodを呼びうるAPI（`lua_getfield`など）は使わず、raw系だけを使う。
@@ -42,9 +43,12 @@ const T_TABLE: c_int = 5;
 
 /// 表を読むときの入れ子の上限。これより深い値は`Nil`として扱う。
 const MAX_DEPTH: usize = 32;
+/// 1回に読む値の数の上限。共有・循環する表を読み続けないよう、超えた分は`Nil`として扱う。
+const MAX_NODES: usize = 100_000;
 
 // Neovim本体が公開しているLuaJITのシンボル。cdylibを読み込んだときに解決される。
-unsafe extern "C" {
+// LuaJITのエラーはunwindで伝わるため`C-unwind`で宣言する。
+unsafe extern "C-unwind" {
     fn lua_gettop(l: *mut LuaState) -> c_int;
     fn lua_settop(l: *mut LuaState, idx: c_int);
     fn lua_checkstack(l: *mut LuaState, n: c_int) -> c_int;
@@ -67,6 +71,8 @@ unsafe extern "C" {
     fn lua_next(l: *mut LuaState, idx: c_int) -> c_int;
     fn lua_newuserdata(l: *mut LuaState, size: usize) -> *mut c_void;
     fn lua_setmetatable(l: *mut LuaState, idx: c_int) -> c_int;
+    fn lua_getmetatable(l: *mut LuaState, idx: c_int) -> c_int;
+    fn lua_rawequal(l: *mut LuaState, a: c_int, b: c_int) -> c_int;
     fn lua_pcall(l: *mut LuaState, nargs: c_int, nresults: c_int, errfunc: c_int) -> c_int;
     fn luaL_loadbuffer(
         l: *mut LuaState,
@@ -206,9 +212,13 @@ unsafe fn load_helpers(l: *mut LuaState) -> Result<Refs> {
             timer_stop: field("timer_stop"),
             failed: field("failed"),
             callback_meta: {
-                lua_createtable(l, 0, 1);
+                lua_createtable(l, 0, 2);
                 push_str(l, "__gc");
                 lua_pushcclosure(l, drop_callback, 0);
+                lua_rawset(l, -3);
+                // `getmetatable`から`__gc`を取り出せないようにする。
+                push_str(l, "__metatable");
+                lua_pushboolean(l, 0);
                 lua_rawset(l, -3);
                 luaL_ref(l, REGISTRY)
             },
@@ -290,7 +300,7 @@ pub fn call(helper: Helper, target: Option<&LuaRef>, args: &[Value]) -> Result<V
             if lua_pcall(l, nargs, 1, 0) != 0 {
                 return Err(Error::new(read_string(l, -1)));
             }
-            Ok(read(l, -1, 0))
+            Ok(read(l, -1, 0, &mut { MAX_NODES }))
         })();
         lua_settop(l, top);
         result
@@ -405,7 +415,12 @@ unsafe extern "C" fn call_callback(l: *mut LuaState) -> c_int {
             (*slot.read_unaligned()).clone()
         };
         // SAFETY: 引数は呼び出し元が積んだもので、読むだけでスタックは変えない。
-        let args = unsafe { (1..=lua_gettop(l)).map(|i| read(l, i, 0)).collect() };
+        let mut budget = MAX_NODES;
+        let args = unsafe {
+            (1..=lua_gettop(l))
+                .map(|i| read(l, i, 0, &mut budget))
+                .collect()
+        };
         with_active(l, || func.call(args))
     }));
     let result = match outcome {
@@ -436,8 +451,21 @@ unsafe extern "C" fn call_callback(l: *mut LuaState) -> c_int {
 
 /// userdataの`__gc`。持っていたRustの関数を解放する。
 unsafe extern "C" fn drop_callback(l: *mut LuaState) -> c_int {
-    // SAFETY: 引数はこのmetatableを持つuserdataだけ。解放後は空のポインタを書き込む。
+    let Some(refs) = REFS.get() else {
+        return 0;
+    };
+    // SAFETY: 引数がこのmetatableを持つuserdataであることを確かめてから読む。
+    // 解放後は空のポインタを書き込み、二重に解放しない。
     unsafe {
+        let top = lua_gettop(l);
+        let ours = lua_getmetatable(l, 1) != 0 && {
+            lua_rawgeti(l, REGISTRY, refs.callback_meta);
+            lua_rawequal(l, -1, -2) != 0
+        };
+        lua_settop(l, top);
+        if !ours {
+            return 0;
+        }
         let slot = lua_touserdata(l, 1).cast::<*mut Function>();
         if !slot.is_null() {
             let func = slot.read_unaligned();
@@ -453,16 +481,20 @@ unsafe extern "C" fn drop_callback(l: *mut LuaState) -> c_int {
 /// スタックの文字列を読む。文字列でなければ型名の代わりに説明を返す。
 unsafe fn read_string(l: *mut LuaState, idx: c_int) -> String {
     // SAFETY: 呼び出し元が`l`と`idx`の有効性を保証する。
-    match unsafe { read(l, idx, 0) } {
+    match unsafe { read(l, idx, 0, &mut { MAX_NODES }) } {
         Value::Str(s) => s,
         other => format!("Luaのエラー: {other:?}"),
     }
 }
 
 /// スタックの値を読む。関数やuserdataは`Nil`として扱う。スタックは変えない。
-unsafe fn read(l: *mut LuaState, idx: c_int, depth: usize) -> Value {
+unsafe fn read(l: *mut LuaState, idx: c_int, depth: usize, budget: &mut usize) -> Value {
     // SAFETY: 呼び出し元が`l`と`idx`の有効性を保証する。`lua_tolstring`は文字列にだけ使う
     // （数値に使うとその場で文字列へ変わり、`lua_next`を壊すため）。
+    if *budget == 0 {
+        return Value::Nil;
+    }
+    *budget -= 1;
     unsafe {
         match lua_type(l, idx) {
             T_NIL => Value::Nil,
@@ -485,14 +517,16 @@ unsafe fn read(l: *mut LuaState, idx: c_int, depth: usize) -> Value {
                     Value::Str(String::from_utf8_lossy(bytes).into_owned())
                 }
             }
-            T_TABLE if depth < MAX_DEPTH && lua_checkstack(l, 4) != 0 => read_table(l, idx, depth),
+            T_TABLE if depth < MAX_DEPTH && lua_checkstack(l, 4) != 0 => {
+                read_table(l, idx, depth, budget)
+            }
             _ => Value::Nil,
         }
     }
 }
 
 /// 表を読む。keyが1からの連番だけなら`List`、それ以外は文字列keyの`Dict`にする。
-unsafe fn read_table(l: *mut LuaState, idx: c_int, depth: usize) -> Value {
+unsafe fn read_table(l: *mut LuaState, idx: c_int, depth: usize, budget: &mut usize) -> Value {
     // SAFETY: 呼び出し元が`l`と`idx`（表）の有効性を保証する。`lua_next`のkeyは読むだけで変えない。
     unsafe {
         let top = lua_gettop(l);
@@ -501,11 +535,11 @@ unsafe fn read_table(l: *mut LuaState, idx: c_int, depth: usize) -> Value {
         let mut named = Vec::new();
         lua_pushnil(l);
         while lua_next(l, table) != 0 {
-            let value = read(l, -1, depth + 1);
+            let value = read(l, -1, depth + 1, budget);
             match lua_type(l, -2) {
                 T_NUMBER => indexed.push((lua_tonumber(l, -2), value)),
                 T_STRING => {
-                    if let Value::Str(key) = read(l, -2, depth + 1) {
+                    if let Value::Str(key) = read(l, -2, depth + 1, budget) {
                         named.push((key, value));
                     }
                 }
