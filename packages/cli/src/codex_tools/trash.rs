@@ -112,7 +112,8 @@ fn put_command(global: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// すべてのpathを検査してから順に退避する。1つでも拒否なら何も動かさない。
+/// すべてのpathを検査してから順に退避する。検査で1つでも拒否なら何も動かさない。
+/// 移す途中で失敗したら、それまでに移した分をエラーに添える。
 fn put_all(
     global: &Path,
     home: &Path,
@@ -135,10 +136,25 @@ fn put_all(
             }
         }
     }
-    plans
-        .iter()
-        .map(|plan| put(plan, reason, cwd).map(|entry| (entry, plan.source.clone())))
-        .collect()
+    let mut moved = Vec::new();
+    for plan in &plans {
+        match put(plan, reason, cwd) {
+            Ok(entry) => moved.push((entry, plan.source.clone())),
+            Err(error) if moved.is_empty() => return Err(error),
+            Err(error) => {
+                let done: Vec<String> = moved
+                    .iter()
+                    .map(|(_, source)| source.display().to_string())
+                    .collect();
+                return Err(format!(
+                    "{error}\n次の{}件は退避済みです（codex-trash listで確認）:\n{}",
+                    done.len(),
+                    done.join("\n")
+                ));
+            }
+        }
+    }
+    Ok(moved)
 }
 
 /// 1つのpathを退避する計画。
@@ -272,22 +288,45 @@ fn nested_checkouts(directory: &Path) -> Result<()> {
 }
 
 /// Docker buildの対象になり得るrepositoryでは、`.dockerignore`がゴミ箱を除外しているか。
+/// 下位directoryのDockerfileや`<名前>.dockerignore`もあれば、判定できないので除外なしとみなす。
 fn docker_ignores_trash(main: &Path) -> bool {
-    let ignore = main.join(".dockerignore");
-    let docker = ignore.exists()
-        || fs::read_dir(main).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                name.starts_with("dockerfile")
-                    || name.starts_with("containerfile")
-                    || name.contains("compose.y")
-            })
-        });
-    !docker
-        || fs::read_to_string(ignore).is_ok_and(|text| {
-            text.lines()
-                .any(|line| line.trim().trim_matches('/') == REPO_TRASH)
+    let is_docker = |path: &str| {
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        name.starts_with("dockerfile")
+            || name.starts_with("containerfile")
+            || name.ends_with(".dockerignore")
+            || (name.contains("compose") && (name.ends_with(".yml") || name.ends_with(".yaml")))
+    };
+    let tracked = git(main, &["ls-files"]).unwrap_or_default();
+    let root: Vec<String> = fs::read_dir(main)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
         })
+        .unwrap_or_default();
+    let found: Vec<&str> = tracked
+        .lines()
+        .chain(root.iter().map(String::as_str))
+        .filter(|path| is_docker(path))
+        .collect();
+    if found.is_empty() {
+        return true;
+    }
+    // 除外を確かめられるのは、直下の`.dockerignore`だけで、否定patternが無い場合に限る。
+    if found
+        .iter()
+        .any(|path| path.ends_with(".dockerignore") && *path != ".dockerignore")
+    {
+        return false;
+    }
+    fs::read_to_string(main.join(".dockerignore")).is_ok_and(|text| {
+        !text.lines().any(|line| line.trim_start().starts_with('!'))
+            && text
+                .lines()
+                .any(|line| line.trim().trim_matches('/') == REPO_TRASH)
+    })
 }
 
 struct Repository {
@@ -351,6 +390,7 @@ fn put(plan: &Plan, reason: &str, cwd: &Path) -> Result<PathBuf> {
         }
         Err(error) => {
             // `data/`には何も残っていない（複製の途中失敗は複製側で片付ける）。
+            make_writable(&entry);
             let _ = fs::remove_dir_all(&entry);
             Err(format!("{}: 移せません: {error}", plan.source.display()))
         }
@@ -522,6 +562,7 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
             fs::set_permissions(to, meta.permissions())
         })();
         if filled.is_err() {
+            make_writable(to);
             let _ = fs::remove_dir_all(to);
         }
         filled
@@ -636,12 +677,17 @@ fn list_command(global: &Path) -> Result<()> {
     }
     for entry in &entries {
         println!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}{}",
             entry.id(),
             entry.field("trashed_at"),
             entry.field("agent"),
             entry.field("original"),
             entry.field("reason"),
+            if entry.field("source_left").is_empty() {
+                ""
+            } else {
+                "\t元に一部残存"
+            },
         );
     }
     Ok(())
@@ -667,6 +713,7 @@ fn restore_command(global: &Path, ids: &[String]) -> Result<()> {
             .ok_or_else(|| format!("{}: 中身がありません", entry.id()))?;
         match move_path(&data, &original) {
             Ok(Moved::Whole) => {
+                make_writable(&entry.path);
                 remove(&entry.path)
                     .map_err(|e| format!("{}: 片付けられません: {e}", entry.id()))?;
             }
@@ -675,7 +722,15 @@ fn restore_command(global: &Path, ids: &[String]) -> Result<()> {
                 entry.id()
             ),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(format!("{}: 元の場所が空いていません", original.display()));
+                let hint = if entry.field("source_left").is_empty() {
+                    ""
+                } else {
+                    "（退避時に元へ一部が残りました。残った分と手で統合してください）"
+                };
+                return Err(format!(
+                    "{}: 元の場所が空いていません{hint}",
+                    original.display()
+                ));
             }
             Err(e) => return Err(format!("{}: 戻せません: {e}", original.display())),
         }
@@ -937,6 +992,27 @@ mod tests {
         fs::write(main.join("b"), "b").unwrap();
         let entry = put_paths(&global, &home, &main, &["b"]).unwrap().remove(0);
         assert!(entry.starts_with(main.join(REPO_TRASH)));
+        // 否定patternがあれば、除外を確かめられない。
+        fs::write(
+            main.join(".dockerignore"),
+            ".codex-trash/\n!.codex-trash/keep\n",
+        )
+        .unwrap();
+        fs::write(main.join("c"), "c").unwrap();
+        let entry = put_paths(&global, &home, &main, &["c"]).unwrap().remove(0);
+        assert!(entry.starts_with(&global));
+
+        // 下位directoryにだけDockerfileがあるrepository。
+        let nested = dir.0.join("nested");
+        init_repo(&nested);
+        fs::create_dir_all(nested.join("docker")).unwrap();
+        fs::write(nested.join("docker/Dockerfile"), "FROM scratch\n").unwrap();
+        git_ok(&nested, &["add", "docker/Dockerfile"]);
+        fs::write(nested.join("d"), "d").unwrap();
+        let entry = put_paths(&global, &home, &nested, &["d"])
+            .unwrap()
+            .remove(0);
+        assert!(entry.starts_with(&global));
     }
 
     #[test]
