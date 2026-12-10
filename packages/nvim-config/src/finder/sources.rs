@@ -3,13 +3,16 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::nvim::{Buffer, Error, Result, Value, api, call_function, dict};
 
 use super::files;
+use super::git;
 use super::grep::{self, Found, Mode};
 use super::item::{Action, Item, display_path, git_root, tilde};
+use super::lsp;
 
 /// grepで集める件数の上限。
 const GREP_MAX: usize = 1000;
@@ -22,6 +25,13 @@ const RECENT_BONUS: u32 = 16;
 /// 入力のたびに呼ぶ検索。`None`は中断。
 pub type LiveSearch = Arc<dyn Fn(&str, &dyn Fn() -> bool) -> Option<Found> + Send + Sync>;
 
+/// 入力のたびにNeovimの中（LSPなど）へ問い合わせる検索。引数はsessionのid・絞り込みの世代・
+/// 入力。結果は`finder::deliver`へ非同期に届く。
+pub type Remote = Rc<dyn Fn(u64, u64, &str)>;
+
+/// git系pickerの候補の集め方（rootとcwdとhomeから）。
+type GitCollect = fn(&Path, &Path, Option<&Path>) -> Vec<Item>;
+
 /// 候補の集め方。
 pub enum Gather {
     /// もう集めた。
@@ -30,11 +40,15 @@ pub enum Gather {
     Background(Box<dyn FnOnce() -> Vec<Item> + Send>),
     /// 入力のたびに集め直す。並び順は検索の順で、あいまいな絞り込みはしない。
     Live(LiveSearch),
+    /// 入力のたびにNeovimの中で問い合わせる。並び順は問い合わせの順。
+    Remote(Remote),
 }
 
 pub struct Picker {
     pub title: String,
     pub gather: Gather,
+    /// `vim.ui.select`の呼び出しの番号。選ばずに閉じたことを返すために使う。
+    pub choice: Option<i64>,
 }
 
 /// pickerの種類。`:Finder {name}`の名前と対応する。
@@ -52,10 +66,23 @@ pub enum Kind {
     SearchHistory,
     Quickfix,
     Colorschemes,
+    GitFiles,
+    GitStatus,
+    GitDiff,
+    GitLog,
+    GitLogFile,
+    GitBranches,
+    LspDefinitions,
+    LspDeclarations,
+    LspReferences,
+    LspImplementations,
+    LspTypeDefinitions,
+    LspSymbols,
+    LspWorkspaceSymbols,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 25] = [
         Kind::Files,
         Kind::Smart,
         Kind::Recent,
@@ -68,6 +95,19 @@ impl Kind {
         Kind::SearchHistory,
         Kind::Quickfix,
         Kind::Colorschemes,
+        Kind::GitFiles,
+        Kind::GitStatus,
+        Kind::GitDiff,
+        Kind::GitLog,
+        Kind::GitLogFile,
+        Kind::GitBranches,
+        Kind::LspDefinitions,
+        Kind::LspDeclarations,
+        Kind::LspReferences,
+        Kind::LspImplementations,
+        Kind::LspTypeDefinitions,
+        Kind::LspSymbols,
+        Kind::LspWorkspaceSymbols,
     ];
 
     pub fn name(self) -> &'static str {
@@ -84,6 +124,41 @@ impl Kind {
             Kind::SearchHistory => "search_history",
             Kind::Quickfix => "qflist",
             Kind::Colorschemes => "colorschemes",
+            Kind::GitFiles => "git_files",
+            Kind::GitStatus => "git_status",
+            Kind::GitDiff => "git_diff",
+            Kind::GitLog => "git_log",
+            Kind::GitLogFile => "git_log_file",
+            Kind::GitBranches => "git_branches",
+            Kind::LspDefinitions => "lsp_definitions",
+            Kind::LspDeclarations => "lsp_declarations",
+            Kind::LspReferences => "lsp_references",
+            Kind::LspImplementations => "lsp_implementations",
+            Kind::LspTypeDefinitions => "lsp_type_definitions",
+            Kind::LspSymbols => "lsp_symbols",
+            Kind::LspWorkspaceSymbols => "lsp_workspace_symbols",
+        }
+    }
+
+    /// 今の位置についてLSPへ1回だけ要求するpickerの、method・題・候補の表し方。
+    pub fn lsp_request(self) -> Option<(&'static str, &'static str, lsp::Mode)> {
+        let location = |method, title| Some((method, title, lsp::Mode::Location));
+        match self {
+            Kind::LspDefinitions => location("textDocument/definition", "LSP Definitions"),
+            Kind::LspDeclarations => location("textDocument/declaration", "LSP Declarations"),
+            Kind::LspReferences => location("textDocument/references", "LSP References"),
+            Kind::LspImplementations => {
+                location("textDocument/implementation", "LSP Implementations")
+            }
+            Kind::LspTypeDefinitions => {
+                location("textDocument/typeDefinition", "LSP Type Definitions")
+            }
+            Kind::LspSymbols => Some((
+                "textDocument/documentSymbol",
+                "LSP Symbols",
+                lsp::Mode::Symbol,
+            )),
+            _ => None,
         }
     }
 
@@ -192,8 +267,46 @@ pub fn build(kind: Kind) -> Result<Picker> {
                 .collect();
             ("Colorschemes".to_string(), Gather::Ready(items))
         }
+        Kind::GitFiles | Kind::GitStatus | Kind::GitDiff | Kind::GitLog | Kind::GitBranches => {
+            let root = git::root_of(&cwd)
+                .ok_or_else(|| Error::new("gitのリポジトリの中ではありません"))?;
+            let (title, collect): (&str, GitCollect) = match kind {
+                Kind::GitFiles => ("Git Files", git::files),
+                Kind::GitStatus => ("Git Status", git::status),
+                Kind::GitDiff => ("Git Diff", git::hunks),
+                Kind::GitLog => ("Git Log", |root, _, _| git::log(root, None)),
+                _ => ("Git Branches", |root, _, _| git::branches(root)),
+            };
+            let gather =
+                Gather::Background(Box::new(move || collect(&root, &cwd, home.as_deref())));
+            (title.to_string(), gather)
+        }
+        Kind::GitLogFile => {
+            let file = current_file()?
+                .and_then(|file| file.canonicalize().ok())
+                .ok_or_else(|| Error::new("ファイルを開いていません"))?;
+            let root = file
+                .parent()
+                .and_then(git::root_of)
+                .ok_or_else(|| Error::new("gitのリポジトリの中ではありません"))?;
+            let title = format!("Git Log: {}", display_path(&file, &root, None));
+            let gather = Gather::Background(Box::new(move || git::log(&root, Some(&file))));
+            (title, gather)
+        }
+        Kind::LspWorkspaceSymbols => return lsp::workspace_symbols(Buffer::current().handle()),
+        // 位置についての要求は`lsp::request`で送り、結果が届いてから開く。
+        Kind::LspDefinitions
+        | Kind::LspDeclarations
+        | Kind::LspReferences
+        | Kind::LspImplementations
+        | Kind::LspTypeDefinitions
+        | Kind::LspSymbols => return Err(Error::new("LSPの結果を待たずに開けません")),
     };
-    Ok(Picker { title, gather })
+    Ok(Picker {
+        title,
+        gather,
+        choice: None,
+    })
 }
 
 fn files_in(root: PathBuf) -> Gather {

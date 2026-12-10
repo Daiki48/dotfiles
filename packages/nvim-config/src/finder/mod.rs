@@ -1,27 +1,31 @@
-//! `:Finder {picker}`: ファイル・grep・buffer・履歴などをあいまい検索して選ぶファインダー。
+//! `:Finder {picker}`: ファイル・grep・buffer・履歴・git・LSPなどをあいまい検索して選ぶ
+//! ファインダー。`vim.ui.select`もこれで選ぶ。
 //!
 //! 入力欄と一覧の2つのfloatを開く。候補の収集と絞り込みは別スレッドで行い、
 //! 入力が変わるたびに前の絞り込みを打ち切る。描画するのは一覧に収まる件数だけ。
 
 mod files;
+mod git;
 mod grep;
 mod item;
+mod lsp;
 mod matcher;
 mod sources;
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::nvim::{
-    self, Buffer, Function, Keymap, Result, Scope, Value, Window, api, call_function,
-    create_namespace, dict, echo_err, exec, get_option, set_keymap, set_option, spawn,
+    self, Buffer, Error, Function, Keymap, Result, Scope, Value, Window, api, call_function,
+    create_namespace, dict, echo, echo_err, exec, get_option, set_keymap, set_option, spawn,
 };
 use item::{Action, Item};
-use sources::{Gather, Kind, LiveSearch};
+use sources::{Gather, Kind, LiveSearch, Picker, Remote};
 
 /// 起動するキーと、開くpicker。
-const KEYMAPS: [(&str, Kind); 12] = [
+const KEYMAPS: [(&str, Kind); 25] = [
     (";sf", Kind::Files),
     (";sm", Kind::Smart),
     (";sh", Kind::Recent),
@@ -34,6 +38,19 @@ const KEYMAPS: [(&str, Kind); 12] = [
     (";ss", Kind::SearchHistory),
     (";sq", Kind::Quickfix),
     (";sc", Kind::Colorschemes),
+    (";gf", Kind::GitFiles),
+    (";gs", Kind::GitStatus),
+    (";gd", Kind::GitDiff),
+    (";gl", Kind::GitLog),
+    (";gc", Kind::GitLogFile),
+    (";gb", Kind::GitBranches),
+    (";ld", Kind::LspDefinitions),
+    (";lD", Kind::LspDeclarations),
+    (";lr", Kind::LspReferences),
+    (";li", Kind::LspImplementations),
+    (";lt", Kind::LspTypeDefinitions),
+    (";ls", Kind::LspSymbols),
+    (";lw", Kind::LspWorkspaceSymbols),
 ];
 
 const NAMESPACE: &str = "nvim_config_finder";
@@ -56,6 +73,10 @@ struct Session {
     items: Option<Arc<Vec<Item>>>,
     /// 入力のたびに集め直すpickerの検索。
     live: Option<LiveSearch>,
+    /// 入力のたびにNeovimの中で問い合わせるpickerの検索。
+    remote: Option<Remote>,
+    /// `vim.ui.select`の呼び出しの番号。選ばずに閉じたら、そのことを返す。
+    choice: Option<i64>,
     /// 絞り込みの世代。入力のたびに進め、古い世代の処理は途中でやめる。
     generation: Arc<AtomicU64>,
     /// 一覧に表示している候補の動作。
@@ -81,6 +102,7 @@ fn report(result: Result<()>) {
 }
 
 pub fn setup() -> Result<()> {
+    lsp::setup()?;
     for (lhs, kind) in KEYMAPS {
         let keymap = Keymap::new()
             .noremap()
@@ -112,8 +134,17 @@ pub fn setup() -> Result<()> {
 
 fn open(kind: Kind) -> Result<()> {
     close();
+    // LSPの結果を待ってから開く（1件ならそこへ移るだけ）。
+    if let Some((method, title, mode)) = kind.lsp_request() {
+        return lsp::request(method, title, mode);
+    }
     // カーソル下の単語や今のbufferは、windowを開く前に読む。
-    let picker = sources::build(kind)?;
+    show(sources::build(kind)?)
+}
+
+/// `picker`を開く。
+fn show(picker: Picker) -> Result<()> {
+    close();
     // colorschemeの`:hi clear`で消えるため、開くたびに定義する。既存の定義は上書きしない。
     api::<()>(
         "nvim_set_hl",
@@ -153,6 +184,8 @@ fn open(kind: Kind) -> Result<()> {
         limit: layout.list_height,
         items: None,
         live: None,
+        remote: None,
+        choice: picker.choice,
         generation: Arc::new(AtomicU64::new(0)),
         shown: Vec::new(),
         selected: 0,
@@ -177,6 +210,10 @@ fn open(kind: Kind) -> Result<()> {
         }
         Gather::Live(search) => {
             with_session(|s| s.live = Some(search));
+            refresh();
+        }
+        Gather::Remote(remote) => {
+            with_session(|s| s.remote = Some(remote));
             refresh();
         }
         Gather::Background(collect) => {
@@ -305,6 +342,32 @@ impl Finish {
     }
 }
 
+/// `require("nvim_config").finder_locations(token, items)`の入口。
+pub fn receive_locations(token: i64, items: &[Value]) {
+    lsp::receive(token, items);
+}
+
+/// `require("nvim_config").finder_deliver(session, generation, items)`の入口。
+pub fn deliver_symbols(session: i64, generation: i64, items: &[Value]) {
+    let (Ok(session), Ok(generation)) = (u64::try_from(session), u64::try_from(generation)) else {
+        return;
+    };
+    deliver(
+        session,
+        generation,
+        lsp::items(items, lsp::Mode::WorkspaceSymbol),
+    );
+}
+
+/// `require("nvim_config").finder_select(id, prompt, texts)`の入口。
+pub fn ui_select(id: i64, prompt: &str, texts: &[Value]) {
+    if let Err(err) = lsp::select(id, prompt, texts) {
+        // 開けなければ、選ばなかったことを返す。
+        lsp::resolve(id, None);
+        echo_err(&format!("Finder: {err}"));
+    }
+}
+
 /// `require("nvim_config").finder_finish(n)`の入口。`n`は`Finish::ALL`の位置。
 pub fn finish(index: i64) {
     if let Some((_, finish)) = usize::try_from(index).ok().and_then(|i| Finish::ALL.get(i)) {
@@ -371,12 +434,13 @@ struct Row {
 
 /// 入力欄の内容で絞り込み直す。結果は別スレッドから戻ったときに描画する。
 fn refresh() {
-    let Some((id, prompt_buf, items, live, generation, limit)) = with_session(|s| {
+    let Some((id, prompt_buf, items, live, remote, generation, limit)) = with_session(|s| {
         (
             s.id,
             s.prompt_buf,
             s.items.clone(),
             s.live.clone(),
+            s.remote.clone(),
             s.generation.clone(),
             s.limit,
         )
@@ -390,6 +454,11 @@ fn refresh() {
         .unwrap_or_default();
 
     let current = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(remote) = remote {
+        // 結果は`deliver`に届く。古い世代の結果は捨てる。
+        remote(id, current, &query);
+        return;
+    }
     let slot = Arc::new(Mutex::new(None));
     let result = slot.clone();
     let work: Box<dyn FnOnce() -> Option<(Vec<Row>, String)> + Send> = if let Some(search) = live {
@@ -438,6 +507,28 @@ fn refresh() {
             }
         },
     );
+}
+
+/// `Gather::Remote`の問い合わせの結果を、届いた順のまま描画する。
+pub fn deliver(session: u64, generation: u64, items: Vec<Item>) {
+    let limit = with_session(|s| {
+        (s.id == session && s.generation.load(Ordering::Acquire) == generation).then_some(s.limit)
+    })
+    .flatten();
+    let Some(limit) = limit else {
+        return;
+    };
+    let total = items.len();
+    let rows = items
+        .into_iter()
+        .take(limit)
+        .map(|item| Row {
+            text: item.text,
+            ranges: item.marks,
+            action: item.action,
+        })
+        .collect();
+    report(render(rows, &total.to_string()));
 }
 
 /// grepの結果を、検索の順のまま一覧に収まる件数だけ行にする。
@@ -535,7 +626,15 @@ fn select(delta: i64) -> Result<()> {
 
 /// 選択中の候補を実行する。候補がなければ閉じるだけ。
 fn accept(how: Open) -> Result<()> {
-    let action = with_session(|s| s.shown.get(s.selected).cloned()).flatten();
+    let action = with_session(|s| {
+        let action = s.shown.get(s.selected).cloned();
+        if matches!(action, Some(Action::Choice { .. })) {
+            // 選んだことを返すので、閉じたときに「選ばなかった」とは返さない。
+            s.choice = None;
+        }
+        action
+    })
+    .flatten();
     close();
     match action {
         Some(action) => perform(action, how),
@@ -547,13 +646,22 @@ fn accept(how: Open) -> Result<()> {
 fn perform(action: Action, how: Open) -> Result<()> {
     match action {
         Action::File { path, pos } => {
-            // カレントディレクトリの中なら、buffer名を相対パスにする。
-            let path: String = call_function(
-                "fnamemodify",
-                [path.to_string_lossy().into_owned().into(), ":.".into()],
-            )?;
-            let escaped: String = call_function("fnameescape", [path.into()])?;
-            exec(&format!("{} {escaped}", how.edit()))?;
+            // `<C-o>`で戻れるよう、移る前の位置をjumplistに残す。
+            exec("normal! m'")?;
+            // 今のbufferのファイルなら開き直さない（`:edit`で読み直すとLSPなどが付け直しになる）。
+            let same = how == Open::Edit
+                && Buffer::current()
+                    .name()
+                    .is_ok_and(|name| !name.is_empty() && Path::new(&name) == path);
+            if !same {
+                // カレントディレクトリの中なら、buffer名を相対パスにする。
+                let path: String = call_function(
+                    "fnamemodify",
+                    [path.to_string_lossy().into_owned().into(), ":.".into()],
+                )?;
+                let escaped: String = call_function("fnameescape", [path.into()])?;
+                exec(&format!("{} {escaped}", how.edit()))?;
+            }
             if let Some((line, col)) = pos {
                 // 行が消えているなどで移れなくても、ファイルは開いたままにする。
                 if Window::current().set_cursor(line, col).is_ok() {
@@ -580,7 +688,84 @@ fn perform(action: Action, how: Open) -> Result<()> {
             exec(&format!("tcd {escaped}"))?;
             open(Kind::Files)
         }
+        Action::Commit { root, hash, file } => show_commit(&root, &hash, file.as_deref(), how),
+        Action::Branch { root, name } => {
+            switch_branch(&root, &name);
+            Ok(())
+        }
+        Action::Choice { id, index } => {
+            lsp::resolve(id, Some(index));
+            Ok(())
+        }
         Action::None => Ok(()),
+    }
+}
+
+/// LSPの結果が1件だけのとき、選ばずにそこへ移る。
+fn jump(action: Option<Action>) -> Result<()> {
+    match action {
+        Some(action) => perform(action, Open::Edit),
+        None => Ok(()),
+    }
+}
+
+/// commitの内容を`gitshow://{hash}`というbufferに出す。`file`があれば、その差分へ移る。
+fn show_commit(root: &Path, hash: &str, file: Option<&Path>, how: Open) -> Result<()> {
+    let output =
+        git::run(root, &["show", "--no-color", "--no-ext-diff", hash]).map_err(Error::new)?;
+    let lines: Vec<String> = String::from_utf8_lossy(&output)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    how.prepare()?;
+    let name = format!("gitshow://{hash}");
+    let existing = Buffer::list()
+        .into_iter()
+        .find(|buf| buf.name().is_ok_and(|n| n == name));
+    let buf = match existing {
+        Some(buf) => buf,
+        None => {
+            let buf = Buffer::create(false, true)?;
+            set_option("bufhidden", "wipe", Scope::Buf(buf))?;
+            buf.set_lines(lines.clone())?;
+            set_option("modifiable", false, Scope::Buf(buf))?;
+            set_option("filetype", "git", Scope::Buf(buf))?;
+            buf.set_name(&name)?;
+            buf
+        }
+    };
+    exec("normal! m'")?;
+    api::<()>("nvim_win_set_buf", [0.into(), buf.into()])?;
+    // ファイルの履歴から選んだときは、そのファイルの差分を先頭に出す。
+    let relative = file.and_then(|f| f.strip_prefix(root).ok());
+    if let Some(relative) = relative {
+        let header = format!("diff --git a/{}", relative.to_string_lossy());
+        if let Some(index) = lines.iter().position(|line| line.starts_with(&header)) {
+            Window::current().set_cursor(index + 1, 0)?;
+            exec("normal! zt")?;
+        }
+    }
+    Ok(())
+}
+
+/// branchへ切り替える。リモートbranchは、それを追うローカルbranchへ切り替える。
+fn switch_branch(root: &Path, name: &str) {
+    let remotes: Vec<String> = git::run(root, &["remote"])
+        .map(|output| {
+            String::from_utf8_lossy(&output)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let local = git::local_name(name, &remotes);
+    match git::run(root, &["switch", &local]) {
+        Ok(_) => {
+            // 切り替えで変わったファイルを読み直す。
+            let _ = exec("checktime");
+            echo(&format!("Finder: {local}へ切り替えました"));
+        }
+        Err(message) => echo_err(&format!("Finder: {local}へ切り替えられません: {message}")),
     }
 }
 
@@ -597,6 +782,10 @@ fn close() {
     };
     // 動いている絞り込みを打ち切る。
     session.generation.fetch_add(1, Ordering::AcqRel);
+    // `vim.ui.select`で選ばずに閉じた。
+    if let Some(id) = session.choice {
+        lsp::resolve(id, None);
+    }
     for win in [session.prompt_win, session.list_win] {
         if win.is_valid() {
             let _ = win.close();
