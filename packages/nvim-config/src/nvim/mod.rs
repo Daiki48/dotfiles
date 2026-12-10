@@ -367,7 +367,7 @@ impl Keymap {
     }
 }
 
-/// globalなkeymapを設定する。`mode`は`"n"`・`"v"`・`"t"`など。
+/// globalなkeymapを設定する。`mode`は`"n"`・`"x"`・`"t"`など。`"v"`はSelectモードも含む。
 pub fn set_keymap(mode: &str, lhs: &str, rhs: &str, keymap: &Keymap) -> Result<()> {
     api(
         "nvim_set_keymap",

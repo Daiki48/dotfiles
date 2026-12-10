@@ -25,7 +25,7 @@ pub fn setup() -> Result<()> {
                 echo_err(&format!("Jump: {err}"));
             }
         });
-    for mode in ["n", "v", "o"] {
+    for mode in ["n", "x", "o"] {
         set_keymap(mode, "s", "", &keymap)?;
     }
     Ok(())
