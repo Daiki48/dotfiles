@@ -12,8 +12,8 @@ return {
 
   config = function()
     require("oil").setup({
-      -- ディレクトリのbuffer（`nvim .`、`:e src/`）はnvim-configのファイラーが開く。
-      -- oil.nvimは編集機能を移すまで`;ee`のfloatだけで使う。
+      -- ディレクトリのbuffer（`nvim .`、`:e src/`）と`;ee`のfloatはnvim-configのファイラーが開く。
+      -- oil.nvimは削除するまで`:Oil`でだけ使える。
       default_file_explorer = false,
       -- Id is automatically added at the beginning, and name at the end
       -- See :help oil-columns
@@ -203,7 +203,6 @@ return {
     -- set keymaps
     local keymap = vim.keymap -- for conciseness
 
-    keymap.set("n", ";ee", "<cmd>Oil --float .<CR>", { desc = "Open file explorer" }) -- open file explorer
     -- keymap.set("n", ";ee", "<cmd>Oil --float .<CR>", { desc = "Open file explorer" }) -- open file explorer
     -- keymap.set("n", ";ef", "<cmd>Oil .<CR>", { desc = "Toggle file explorer on current file" }) -- toggle file explorer on current file
     -- keymap.set("n", ";ec", "<cmd>Oil<CR>", { desc = "Open parent directory" }) -- open parent directory

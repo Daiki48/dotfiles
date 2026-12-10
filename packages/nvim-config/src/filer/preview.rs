@@ -1,4 +1,5 @@
 //! ファイラーのプレビュー。右に分割したwindowへ、カーソル下の項目の中身を出す。
+//! floatのファイラーでは、floatを左半分に縮め、右半分に別のfloatを開く。
 //! ファイルは読み込まずに先頭だけを表示用のbufferへ写すので、LSPなどは動かない。
 
 use std::fs::File;
@@ -13,6 +14,8 @@ use super::listing;
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_LINES: usize = 500;
 const WINDOW_VAR: &str = "filer_preview";
+/// プレビューのために縮めたfloatの、元の幅。
+const FLOAT_WIDTH_VAR: &str = "filer_float_width";
 
 /// 今のtabのプレビューwindow。
 fn find() -> Option<Window> {
@@ -30,19 +33,69 @@ pub fn close() {
     if let Some(win) = find() {
         let _ = win.close();
     }
+    // 縮めたfloatを元の幅に戻す。
+    for win in Window::list_in_tab().unwrap_or_default() {
+        if let Ok(width) = win.var::<i64>(FLOAT_WIDTH_VAR) {
+            let _ = api::<()>(
+                "nvim_win_set_config",
+                [win.into(), dict([("width", width.into())])],
+            );
+            let _ = win.del_var(FLOAT_WIDTH_VAR);
+        }
+    }
+}
+
+fn number(config: &Value, key: &str) -> i64 {
+    match config.get(key) {
+        Some(Value::Int(n)) => *n,
+        #[allow(clippy::cast_possible_truncation)]
+        Some(Value::Float(f)) => *f as i64,
+        _ => 0,
+    }
+}
+
+/// floatを左半分に縮め、右半分に開くプレビューの設定を返す。
+fn beside(win: Window, config: &Value) -> Result<Value> {
+    let (row, col) = (number(config, "row"), number(config, "col"));
+    let (width, height) = (number(config, "width"), number(config, "height"));
+    // 枠の2列を除いて半分ずつにする。
+    let left = ((width - 2) / 2).max(1);
+    win.set_var(FLOAT_WIDTH_VAR, width)?;
+    api::<()>(
+        "nvim_win_set_config",
+        [win.into(), dict([("width", left.into())])],
+    )?;
+    Ok(dict([
+        ("relative", "editor".into()),
+        ("row", row.into()),
+        ("col", (col + left + 2).into()),
+        ("width", (width - left - 2).max(1).into()),
+        ("height", height.into()),
+        ("border", "rounded".into()),
+        ("focusable", false.into()),
+    ]))
 }
 
 /// 開いていれば閉じ、なければ今のwindowの右に開いて`path`を出す。
 pub fn toggle(path: &Path, is_dir: bool, show_hidden: bool) -> Result<()> {
-    if let Some(win) = find() {
-        return win.close();
+    if find().is_some() {
+        close();
+        return Ok(());
     }
+    let current = Window::current();
+    let config: Value = api("nvim_win_get_config", [current.into()])?;
+    // floatは分割できないため、隣に別のfloatを開く。
+    let placement = if config
+        .get("relative")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.is_empty())
+    {
+        beside(current, &config)?
+    } else {
+        dict([("split", "right".into()), ("win", current.into())])
+    };
     let buf = scratch()?;
-    let win = Window::open(
-        buf,
-        false,
-        dict([("split", "right".into()), ("win", Window::current().into())]),
-    )?;
+    let win = Window::open(buf, false, placement)?;
     win.set_var(WINDOW_VAR, true)?;
     show(win, path, is_dir, show_hidden)
 }
