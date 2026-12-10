@@ -1,12 +1,16 @@
 //! ファイラー。ディレクトリを`filer:///path/`という名前のbufferで表示する。
 //!
 //! ファイルから`-`で親ディレクトリを開き、`nvim .`・`:e dir/`もこれで開く（netrwの置き換え）。
-//! 各行は`/{id} {名前}`で、IDから元の項目を引く（段階的に、編集してファイル操作へ反映する）。
+//! 各行は`/{id} {名前}`で、IDから元の項目を引く。bufferを編集して`:w`すると、
+//! 作成・リネーム・移動・コピー・削除として反映する（`save`）。
 
 mod icon_table;
 mod icons;
 mod listing;
+mod ops;
+mod plan;
 mod preview;
+mod save;
 mod view;
 
 use std::cell::{Cell, RefCell};
@@ -23,6 +27,8 @@ use view::Row;
 
 const SCHEME: &str = "filer://";
 const NAMESPACE: &str = "nvim_config_filer";
+/// 編集で増えた行（`yyp`など）のIDを隠すextmarkの名前空間。
+const EDIT_NAMESPACE: &str = "nvim_config_filer_edit";
 const FILETYPE: &str = "filer";
 /// ファイラーを開く前のbuffer（`q`で戻る先）を持つwindow変数。
 const RETURN_VAR: &str = "filer_return";
@@ -69,6 +75,28 @@ thread_local! {
     static SHOW_HIDDEN: Cell<bool> = const { Cell::new(true) };
     /// 次に表示したときにカーソルを置く項目の名前（ディレクトリごと）。
     static PENDING: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
+    /// bufferごとの、最後に描いたときの行のID。
+    static ORIGINAL: RefCell<HashMap<i32, Vec<u64>>> = RefCell::new(HashMap::new());
+}
+
+/// 最後に描いたときの`buf`の行のID。
+fn original_ids(buf: Buffer) -> Vec<u64> {
+    ORIGINAL.with_borrow(|o| o.get(&buf.handle()).cloned().unwrap_or_default())
+}
+
+/// IDの元の項目。
+fn source(id: u64) -> Option<plan::Source> {
+    ENTRIES.with_borrow(|entries| {
+        entries.get(&id).map(|known| plan::Source {
+            dir: known.dir.clone(),
+            name: known.entry.name.clone(),
+            is_dir: known.entry.is_dir(),
+        })
+    })
+}
+
+fn is_modified(buf: Buffer) -> bool {
+    get_option::<bool>("modified", Scope::Buf(buf)).unwrap_or(false)
 }
 
 fn report(result: Result<()>) {
@@ -107,6 +135,9 @@ pub fn setup() -> Result<()> {
         if let Some(buf) = arg_buf(args) {
             report(render(buf));
         }
+    })?;
+    create_autocmd(&["BufWriteCmd"], &format!("{SCHEME}*"), false, |_| {
+        report(save::save());
     })?;
     create_autocmd(&["BufEnter"], "*", true, |args| {
         if let Some(buf) = arg_buf(args) {
@@ -279,11 +310,14 @@ fn render(buf: Buffer) -> Result<()> {
     let rows = view::rows(&entries, &ids);
 
     for (name, value) in [
-        ("buftype", Value::from("nofile")),
+        // `:w`を`BufWriteCmd`で受ける。
+        ("buftype", Value::from("acwrite")),
         ("bufhidden", "hide".into()),
         ("buflisted", false.into()),
         ("swapfile", false.into()),
         ("modifiable", true.into()),
+        // 描き直しをundoの履歴に残さない（`u`で前の一覧へ戻らないように）。
+        ("undolevels", (-1).into()),
     ] {
         set_option(name, value, Scope::Buf(buf))?;
     }
@@ -293,8 +327,10 @@ fn render(buf: Buffer) -> Result<()> {
     } else {
         lines
     })?;
-    set_option("modifiable", false, Scope::Buf(buf))?;
+    // -123456はglobalの値を使う指定。
+    set_option("undolevels", -123_456, Scope::Buf(buf))?;
     set_option("modified", false, Scope::Buf(buf))?;
+    ORIGINAL.with_borrow_mut(|o| o.insert(buf.handle(), ids.clone()));
     decorate(buf, &rows)?;
 
     if !buf.var::<bool>("filer_ready").unwrap_or(false) {
@@ -317,6 +353,14 @@ fn render(buf: Buffer) -> Result<()> {
     Ok(())
 }
 
+/// 装飾のextmark。行を消したら一緒に消える（次の行へ寄らない）ようにする。
+fn mark(pairs: Vec<(&str, Value)>) -> Value {
+    let mut pairs: Vec<(String, Value)> =
+        pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    pairs.push(("invalidate".to_string(), true.into()));
+    Value::Dict(pairs)
+}
+
 fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
     define_highlights(rows)?;
     let ns = create_namespace(NAMESPACE)?;
@@ -326,7 +370,7 @@ fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
             ns,
             line,
             0,
-            dict([("end_col", row.prefix.into()), ("conceal", "".into())]),
+            mark(vec![("end_col", row.prefix.into()), ("conceal", "".into())]),
         )?;
         let mut chunks = vec![Value::List(vec![
             format!("{} ", row.icon.glyph).into(),
@@ -341,9 +385,11 @@ fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
             ns,
             line,
             row.prefix,
-            dict([
+            mark(vec![
                 ("virt_text", Value::List(chunks)),
                 ("virt_text_pos", "inline".into()),
+                // 名前の先頭に文字を入れても、列は名前の前に留まる。
+                ("right_gravity", false.into()),
             ]),
         )?;
         if let Some(hl) = row.name_hl {
@@ -351,7 +397,13 @@ fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
                 ns,
                 line,
                 row.prefix,
-                dict([("end_col", row.line.len().into()), ("hl_group", hl.into())]),
+                mark(vec![
+                    ("end_col", row.line.len().into()),
+                    ("hl_group", hl.into()),
+                    // 名前を書き換えても、新しい名前に色が付く。
+                    ("right_gravity", false.into()),
+                    ("end_right_gravity", true.into()),
+                ]),
             )?;
         }
         if let Some(eol) = &row.eol {
@@ -359,7 +411,7 @@ fn decorate(buf: Buffer, rows: &[Row]) -> Result<()> {
                 ns,
                 line,
                 0,
-                dict([
+                mark(vec![
                     (
                         "virt_text",
                         Value::List(vec![Value::List(vec![
@@ -488,13 +540,35 @@ fn setup_buffer(buf: Buffer) -> Result<()> {
             .callback(move || report(run(act)));
         buf.set_keymap("n", lhs, "", &keymap)?;
     }
-    // 開いたままのbufferへ戻ったときは、読み直して最新にする。
+    // 開いたままのbufferへ戻ったときは、読み直して最新にする。編集中なら編集を残す。
     buf.on(&["BufEnter"], move || {
-        if buf == Buffer::current() {
+        if buf == Buffer::current() && !is_modified(buf) {
             report(render(buf));
         }
     })?;
-    buf.on(&["CursorMoved"], || report(on_cursor_moved()))
+    buf.on(&["TextChanged", "TextChangedI"], move || {
+        report(conceal_ids(buf))
+    })?;
+    buf.on(&["CursorMoved", "CursorMovedI"], || {
+        report(on_cursor_moved())
+    })
+}
+
+/// extmarkは行の複製に付いてこないため、編集のたびにすべての行のIDを隠し直す。
+fn conceal_ids(buf: Buffer) -> Result<()> {
+    let ns = create_namespace(EDIT_NAMESPACE)?;
+    buf.clear_namespace(ns)?;
+    for (row, line) in buf.lines()?.iter().enumerate() {
+        if let Some((_, start)) = view::parse_id(line) {
+            buf.set_extmark(
+                ns,
+                row,
+                0,
+                dict([("end_col", start.into()), ("conceal", "".into())]),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// カーソルを名前より左へ行かせず、プレビューを追従させる。
@@ -527,6 +601,10 @@ fn run(act: Act) -> Result<()> {
             None => Ok(()),
         },
         Act::Close => close(),
+        Act::Refresh | Act::ToggleHidden if is_modified(buf) => {
+            echo_err("Filer: 保存していない変更があります（:wで反映、:e!で破棄）");
+            Ok(())
+        }
         Act::Refresh => render(buf),
         Act::Parent => open_parent(),
         Act::Cwd => open_dir(&absolute(".")?, None),
@@ -561,10 +639,20 @@ fn run(act: Act) -> Result<()> {
 }
 
 /// カーソル下の項目を開く。ディレクトリはファイラーで、ファイルは相対パスで開く。
+/// 新しい行や名前を変えた行は、保存するまで開かない。
 fn select(how: Open) -> Result<()> {
-    let Some((dir, entry)) = entry_under_cursor()? else {
+    let line = current_line(Window::current())?;
+    let Some((dir, entry)) = lookup(&line) else {
+        if !line.trim().is_empty() {
+            echo_err("Filer: 新しい項目は、保存（:w）してから開いてください");
+        }
         return Ok(());
     };
+    let start = view::parse_id(&line).map_or(0, |(_, start)| start);
+    if line[start..].trim_end_matches('/') != entry.name {
+        echo_err("Filer: 名前を変えた項目は、保存（:w）してから開いてください");
+        return Ok(());
+    }
     let path = dir.join(&entry.name);
     let cmd = match how {
         Open::Edit => "edit",
