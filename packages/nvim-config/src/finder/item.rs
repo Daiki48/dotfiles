@@ -72,6 +72,22 @@ pub enum Action {
     Colorscheme(String),
     /// tabのカレントディレクトリを移し、そこでファイルを探す。
     Project(PathBuf),
+    /// commitの内容（`git show`）を表示する。`file`はファイルの履歴から選んだときのファイル。
+    Commit {
+        root: PathBuf,
+        hash: String,
+        file: Option<PathBuf>,
+    },
+    /// branchへ切り替える（`git switch`）。
+    Branch {
+        root: PathBuf,
+        name: String,
+    },
+    /// `vim.ui.select`の選択。`id`は呼び出しごとの番号、`index`は1から。
+    Choice {
+        id: i64,
+        index: usize,
+    },
     /// 何もしない（位置を持たないquickfixの行など）。
     None,
 }

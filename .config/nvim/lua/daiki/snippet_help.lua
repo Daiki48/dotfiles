@@ -42,7 +42,6 @@ local function load_snippets()
 
   local items = {}
   for name, snippet in pairs(data) do
-    local body_str = body_to_string(snippet.body)
     table.insert(items, {
       text = snippet.prefix .. " " .. name .. " " .. (snippet.description or ""),
       prefix = snippet.prefix,
@@ -50,11 +49,6 @@ local function load_snippets()
       description = snippet.description or "",
       category = get_category(snippet.prefix),
       body = snippet.body,
-      -- snacks.nvimのプレビュー用フィールド
-      preview = {
-        text = body_str,
-        ft = "rust",
-      },
     })
   end
   table.sort(items, function(a, b)
@@ -63,15 +57,10 @@ local function load_snippets()
   return items
 end
 
--- フォーマット
+-- 一覧の1行（ファインダーで照合する文字列）
 local function format_item(item)
   local icons = { Leptos = " ", Axum = " ", SQLx = " " }
-  return {
-    { icons[item.category] or " ", "SnacksPickerIcon" },
-    { item.prefix, "SnacksPickerLabel" },
-    { "  ", "SnacksPickerDelimiter" },
-    { item.description, "SnacksPickerComment" },
-  }
+  return (icons[item.category] or " ") .. item.prefix .. "  " .. item.description
 end
 
 -- スニペットを挿入
@@ -88,38 +77,12 @@ function M.show()
     return
   end
 
-  Snacks.picker({
-    title = "Rust Snippets",
-    items = items,
-    format = format_item,
-    preview = "preview", -- 組み込みプレビューを使用（item.previewを表示）
-    layout = {
-      preset = "default", -- プレビュー付きレイアウト
-    },
-    confirm = function(picker, item)
-      picker:close()
-      -- スニペットを挿入
+  -- vim.ui.selectはnvim-configのファインダーで選ぶ。
+  vim.ui.select(items, { prompt = "Rust Snippets", format_item = format_item }, function(item)
+    if item then
       insert_snippet(item.body)
-    end,
-    win = {
-      input = {
-        keys = {
-          -- Ctrl+y でクリップボードにコピー（挿入せずに）
-          ["<C-y>"] = {
-            function(self)
-              local item = self:current()
-              if item then
-                vim.fn.setreg("+", item.prefix)
-                vim.notify("Copied: " .. item.prefix, vim.log.levels.INFO)
-              end
-            end,
-            mode = { "i", "n" },
-            desc = "Copy prefix",
-          },
-        },
-      },
-    },
-  })
+    end
+  end)
 end
 
 return M

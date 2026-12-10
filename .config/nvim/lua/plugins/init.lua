@@ -6,8 +6,6 @@ return {
   require("plugins.editorconfig-vim"),
   require("plugins.lualine"),
   require("plugins.gitsigns"),
-  require("plugins.oil"),
-  require("plugins.oil-vcs-status"),
   require("plugins.nvim-autopairs"),
   require("plugins.vim-startuptime"),
   -- require("plugins.telescope"),
