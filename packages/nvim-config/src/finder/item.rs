@@ -88,6 +88,8 @@ pub enum Action {
         id: i64,
         index: usize,
     },
+    /// 今のリポジトリのIssue・PR・Discussionの詳細を開く。
+    GitHub(crate::harness::GithubItem),
     /// 何もしない（位置を持たないquickfixの行など）。
     None,
 }

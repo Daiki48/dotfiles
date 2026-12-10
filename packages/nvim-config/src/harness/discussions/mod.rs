@@ -103,15 +103,22 @@ where
     );
 }
 
-/// 一覧を取り直す。前回の取得が終わっていなければ何もしない。
-pub fn refresh(cwd: PathBuf) {
-    let start = DISCUSSIONS.with_borrow_mut(|d| {
+/// 対象のリポジトリ（cwd）を切り替える。変わったら一覧と詳細を捨てる。
+pub fn use_cwd(cwd: PathBuf) {
+    DISCUSSIONS.with_borrow_mut(|d| {
         if d.cwd != cwd {
             *d = Discussions {
-                cwd: cwd.clone(),
+                cwd,
                 ..Discussions::default()
             };
         }
+    });
+}
+
+/// 一覧を取り直す。前回の取得が終わっていなければ何もしない。
+pub fn refresh(cwd: PathBuf) {
+    use_cwd(cwd.clone());
+    let start = DISCUSSIONS.with_borrow_mut(|d| {
         if d.list_inflight {
             return false;
         }
