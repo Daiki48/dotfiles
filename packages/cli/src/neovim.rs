@@ -191,6 +191,18 @@ fn parse_tree_sitter_version(output: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+/// ビルド済みのNeovimをインストールするコマンド
+///
+/// `make install`は`deps`と`nvim`のターゲットを経由して依存の設定とビルドをやり直すため、
+/// sudoで実行するとビルド成果物がroot所有になり、次回の`make distclean`が失敗する。
+/// ビルドは直前の`make`で済んでいるので、rootではインストールだけを行う。
+fn install_command(repo_path: &std::path::Path) -> Command {
+    let mut cmd = Command::new("sudo");
+    cmd.args(["cmake", "--install", "build"])
+        .current_dir(repo_path);
+    cmd
+}
+
 /// 指定タグでNeovimをソースビルド
 fn build_from_source(distro: &Distro, tag: &str) -> Result<()> {
     println!("Installing build dependencies...");
@@ -308,12 +320,10 @@ fn build_from_source(distro: &Distro, tag: &str) -> Result<()> {
     run_command(cmd_build, "Neovimのビルドに失敗しました")?;
 
     println!("Neovimをインストール中...(sudoパスワードが必要な場合があります)");
-    let mut cmd_install = Command::new("sudo");
-    cmd_install
-        .arg("make")
-        .arg("install")
-        .current_dir(&repo_path);
-    run_command(cmd_install, "Neovimのインストールに失敗しました")?;
+    run_command(
+        install_command(&repo_path),
+        "Neovimのインストールに失敗しました",
+    )?;
 
     println!(
         "ビルドとインストールが完了しました。リポジトリは {:?} に保持されています",
@@ -325,7 +335,17 @@ fn build_from_source(distro: &Distro, tag: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tree_sitter_version;
+    use super::{install_command, parse_tree_sitter_version};
+    use std::path::Path;
+
+    #[test]
+    fn インストールはビルドをやり直さずcmake_installだけをsudoで行う() {
+        let cmd = install_command(Path::new("/tmp/neovim"));
+        assert_eq!(cmd.get_program(), "sudo");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["cmake", "--install", "build"]);
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp/neovim")));
+    }
 
     #[test]
     fn tree_sitterのバージョンを解析できる() {

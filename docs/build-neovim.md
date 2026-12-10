@@ -104,8 +104,10 @@ make CMAKE_BUILD_TYPE=RelWithDebInfo
 After the build, let's installing!
 
 ```sh
-sudo make install
+sudo cmake --install build
 ```
+
+`sudo make install` re-runs the dependency build as root, which leaves root-owned files in `.deps` and `build` and makes the next `make distclean` fail.
 
 ## Check Neovim version
 
