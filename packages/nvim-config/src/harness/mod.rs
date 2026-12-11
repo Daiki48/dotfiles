@@ -746,6 +746,9 @@ fn activate() -> Result<()> {
         Some(Action::Agent(LineAction::Open { buf, .. })) => focus_buffer(Buffer::from(buf)),
         Some(Action::Agent(LineAction::Start { agent })) => start(agent),
         Some(Action::Ci(CiLine {
+            links: Some(run), ..
+        })) => open_ci_link(run),
+        Some(Action::Ci(CiLine {
             node: Some(node), ..
         })) => {
             if ci::is_expanded(node) {
@@ -826,6 +829,9 @@ fn expand() -> Result<()> {
         Some(Action::Issue(IssueLine {
             number: Some(number),
         })) => return show_issue(number),
+        Some(Action::Ci(CiLine {
+            links: Some(run), ..
+        })) => return open_ci_link(run),
         Some(Action::Ci(CiLine {
             node: Some(node), ..
         })) => ci::expand(node),
@@ -923,6 +929,16 @@ fn open_full_log() -> Result<()> {
             echo("Harness: ログを取得中です（実行中のjobは完了後に取得できます）");
             render()
         }
+    }
+}
+
+/// CIの関連の行で、カーソル下のPR・Issueを開く。番号の外ではPRを優先して最初の1件を開く。
+fn open_ci_link(run: u64) -> Result<()> {
+    let (_, col) = Window::current().cursor()?;
+    match ci::link_at(run, col) {
+        Some(ci::model::Link::Pr(number)) => show_pr(number),
+        Some(ci::model::Link::Issue(number)) => show_issue(number),
+        None => Ok(()),
     }
 }
 

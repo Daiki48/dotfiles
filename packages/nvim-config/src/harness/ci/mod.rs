@@ -17,7 +17,7 @@ use crate::nvim::{self, Timer};
 
 use super::github::Fetched;
 use fetch::Response;
-use model::{CiLine, Fetch, Job, JobLog, More, Node, Run, Target, View};
+use model::{CiLine, Fetch, Job, JobLog, Link, Links, More, Node, Run, Target, View};
 
 /// ハーネスを表示している間の更新間隔（秒）。変化がなければ304でAPI回数を消費しない。
 const POLL_SECONDS: i64 = 30;
@@ -28,6 +28,7 @@ enum Key {
     More,
     Jobs(u64),
     Log(u64),
+    Links(u64),
 }
 
 #[derive(Default)]
@@ -46,6 +47,8 @@ struct Ci {
     jobs: HashMap<u64, Fetch<Vec<Job>>>,
     jobs_etag: HashMap<u64, String>,
     logs: HashMap<u64, Fetch<JobLog>>,
+    /// runごとの関連PR・Issue。commitの関連はほぼ変わらないため、展開したときに1回だけ取る。
+    links: HashMap<u64, Fetch<Links>>,
     expanded: HashSet<Node>,
     /// jobの取得後に失敗箇所を自動展開するrun。
     auto_expand: HashSet<u64>,
@@ -225,6 +228,29 @@ fn request_log(ci: &mut Ci, job: u64) {
         vec![Response::Log {
             job,
             result: fetch::log(&cwd, job),
+        }]
+    });
+}
+
+/// 関連のPR・Issueを取りに行く。取得済み・取得中なら何もせず、失敗していれば取り直す。
+fn request_links(ci: &mut Ci, run: u64) {
+    if matches!(ci.links.get(&run), Some(Fetch::Loaded(_) | Fetch::Loading)) {
+        return;
+    }
+    let Some(sha) = all_runs(ci)
+        .iter()
+        .find(|r| r.id == run)
+        .map(|r| r.head_sha.clone())
+        .filter(|sha| !sha.is_empty())
+    else {
+        return;
+    };
+    let cwd = ci.cwd.clone();
+    ci.links.insert(run, Fetch::Loading);
+    spawn(ci, Key::Links(run), move || {
+        vec![Response::Links {
+            run,
+            result: fetch::links(&cwd, &sha),
         }]
     });
 }
@@ -431,6 +457,16 @@ fn apply(ci: &mut Ci, response: Response, open: &mut Option<(u64, Vec<String>, u
             }
             ci.logs.insert(job, fetched);
         }
+        Response::Links { run, result } => {
+            ci.inflight.remove(&Key::Links(run));
+            ci.links.insert(
+                run,
+                match result {
+                    Ok(links) => Fetch::Loaded(links),
+                    Err(err) => Fetch::Failed(err),
+                },
+            );
+        }
         Response::Rate(rate) => {
             if rate.is_some() {
                 ci.rate = rate;
@@ -471,6 +507,7 @@ pub fn lines() -> Vec<(String, CiLine)> {
             older: &ci.older,
             more: &ci.more,
             jobs: &ci.jobs,
+            links: &ci.links,
             logs: &ci.logs,
             expanded: &ci.expanded,
             now: now(),
@@ -496,6 +533,7 @@ pub fn expand(node: Node) {
         }
         match node {
             Node::Run(run) => {
+                request_links(ci, run);
                 let failed = all_runs(ci)
                     .iter()
                     .any(|r| r.id == run && r.state() == model::State::Failure);
@@ -526,6 +564,14 @@ pub fn collapse(node: Node) {
 
 pub fn is_expanded(node: Node) -> bool {
     CI.with_borrow(|ci| ci.expanded.contains(&node))
+}
+
+/// 関連の行で、カーソルのbyte位置`col`が指すPR・Issue。
+pub fn link_at(run: u64, col: usize) -> Option<Link> {
+    CI.with_borrow(|ci| match ci.links.get(&run) {
+        Some(Fetch::Loaded(links)) => model::link_at(links, col),
+        _ => None,
+    })
 }
 
 /// 全branch・今のbranch・mainを順に切り替える。
