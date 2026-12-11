@@ -85,8 +85,12 @@ cover every tool that uses local Git:
   notes or session links (also checked by the `commit-msg` hook for humans and other tools).
 - Shared history is protected: direct pushes to `main`/`master`/the default branch, force pushes
   without `--force-with-lease`, remote ref deletion, `--no-verify` and `core.hooksPath` overrides,
-  releases, repository settings, secrets and manual workflow runs are denied. `gh pr merge` is
-  allowed only when every PR check has passed. Humans can bypass the `pre-push` hook with
+  releases, repository settings, secrets and manual workflow runs are denied. A repository can
+  opt in single read-only workflows for agents by listing their file names in
+  `.github/agent-dispatchable-workflows` on its `main` branch; only
+  `gh workflow run <file> --ref main --repo <owner>/<repo>` without inputs, environment prefixes or
+  wrappers is then allowed. The list is read from that repository's remote `main`, not the working
+  tree, and pull requests that change the list must be merged by a human. `gh pr merge` is allowed only when every PR check has passed. Humans can bypass the `pre-push` hook with
   `git push --no-verify` when they really need to push a protected branch.
 
 Everything else, including rebase, merge, cherry-pick, stash, conflict resolution and chained
