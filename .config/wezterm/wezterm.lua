@@ -7,8 +7,10 @@ local remote_host = "daiki-desktop"
 local remote_prefix = "desktop:"
 
 -- デスクトップのtmuxで任意のコマンドを実行するssh引数を作る
+-- ssh経由のコマンドにはログイン時のLANGが渡らず、tmuxが端末をUTF-8非対応と判定して
+-- 日本語を_に置き換えるため、-uでUTF-8出力を指定する
 local function remote_tmux(...)
-	return { "ssh", "-t", remote_host, "tmux", ... }
+	return { "ssh", "-t", remote_host, "tmux", "-u", ... }
 end
 
 -- デスクトップのtmux mainセッションへattachするコマンド（なければ作成）
