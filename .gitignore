@@ -53,3 +53,5 @@
 # build-nvim-config で各環境ごとに生成するNeovim設定ライブラリ
 .config/nvim/lua/nvim_config.so
 .config/nvim/lua/nvim_config.dylib
+# Claude Codeの同期skill（旧方式のディレクトリリンク経由で書き込まれうる）
+.claude/skills/synced/
