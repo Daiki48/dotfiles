@@ -3,8 +3,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::model::{Job, JobsResponse, Run, RunsResponse, Target, mark_tags};
-use crate::harness::github::{Fetched, api_json, first_line, run};
+use super::model::{
+    Job, JobsResponse, LINKS_QUERY, Links, LinksResponse, Run, RunsResponse, Target, mark_tags,
+};
+use crate::harness::github::{Fetched, api_json, first_line, graphql, run};
 
 /// branchを絞ったときに1回で取得するrunの件数。
 const RUN_LIMIT: usize = 5;
@@ -37,6 +39,10 @@ pub enum Response {
     Log {
         job: u64,
         result: Result<String, String>,
+    },
+    Links {
+        run: u64,
+        result: Result<Links, String>,
     },
     /// 「さらに読み込む」で取得した古いrun。
     More {
@@ -133,6 +139,20 @@ pub fn log(cwd: &Path, job: u64) -> Result<String, String> {
         return Err(first_line(&output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// commitに関連するPRと、PRが閉じるIssue。
+pub fn links(cwd: &Path, sha: &str) -> Result<Links, String> {
+    let response: LinksResponse = graphql(
+        cwd,
+        LINKS_QUERY,
+        &[
+            ("owner", "{owner}".to_string()),
+            ("name", "{repo}".to_string()),
+            ("sha", sha.to_string()),
+        ],
+    )?;
+    Ok(response.links())
 }
 
 /// 残りのAPI回数。`rate_limit`は回数を消費しない。

@@ -33,6 +33,9 @@ pub struct Run {
     pub event: String,
     #[serde(default)]
     pub actor: Option<Actor>,
+    /// runが動いたcommit。関連するPR・Issueを探すのに使う。
+    #[serde(default)]
+    pub head_sha: String,
     /// タグのpushで起動したrun。APIの応答には無いため、手元のタグと照合して付ける。
     #[serde(skip)]
     pub tag: bool,
@@ -284,6 +287,146 @@ pub struct CiLine {
     pub job: Option<u64>,
     /// `o`で移動するstep。
     pub step: Option<u64>,
+    /// 関連するPR・Issueの行。値はrunのid。Enterでカーソル下の番号を開く。
+    pub links: Option<u64>,
+}
+
+/// runに関連するPRと、PRが閉じるIssue。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Links {
+    pub prs: Vec<u64>,
+    pub issues: Vec<u64>,
+}
+
+/// 関連の行から開く先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Pr(u64),
+    Issue(u64),
+}
+
+/// commitに関連するPRと、PRが閉じるIssueを1回で取るGraphQLのquery。
+/// 別のリポジトリのPR・Issueは番号だけでは開けないため、リポジトリのidで除く。
+pub const LINKS_QUERY: &str = "query($owner: String!, $name: String!, $sha: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+    id
+    object(oid: $sha) {
+      ... on Commit {
+        associatedPullRequests(first: 5) {
+          nodes { number repository { id }
+            closingIssuesReferences(first: 10) { nodes { number repository { id } } } }
+        }
+      }
+    }
+  }
+}";
+
+#[derive(Debug, Deserialize)]
+pub struct LinksResponse {
+    data: LinksData,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinksData {
+    repository: Option<LinksRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinksRepository {
+    id: String,
+    object: Option<LinksCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinksCommit {
+    #[serde(default)]
+    associated_pull_requests: Option<Nodes<LinkedPr>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkedPr {
+    number: u64,
+    repository: RepositoryId,
+    closing_issues_references: Option<Nodes<LinkedIssue>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkedIssue {
+    number: u64,
+    repository: RepositoryId,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepositoryId {
+    id: String,
+}
+
+impl LinksResponse {
+    /// 同じリポジトリのPRとIssueを、重複を除いて現れた順に返す。
+    pub fn links(self) -> Links {
+        let mut links = Links::default();
+        let Some(repo) = self.data.repository else {
+            return links;
+        };
+        let prs = repo
+            .object
+            .and_then(|c| c.associated_pull_requests)
+            .map(|n| n.nodes)
+            .unwrap_or_default();
+        for pr in prs.into_iter().filter(|pr| pr.repository.id == repo.id) {
+            if !links.prs.contains(&pr.number) {
+                links.prs.push(pr.number);
+            }
+            let issues = pr.closing_issues_references.map(|n| n.nodes);
+            for issue in issues.unwrap_or_default() {
+                if issue.repository.id == repo.id && !links.issues.contains(&issue.number) {
+                    links.issues.push(issue.number);
+                }
+            }
+        }
+        links
+    }
+}
+
+/// 関連の行の文字列と、各番号が占めるbyte範囲。
+pub fn link_line(links: &Links) -> (String, Vec<(std::ops::Range<usize>, Link)>) {
+    let mut text = "  ↳".to_string();
+    let mut spans = Vec::new();
+    let groups = [
+        ("PR", &links.prs, Link::Pr as fn(u64) -> Link),
+        ("Issue", &links.issues, Link::Issue as fn(u64) -> Link),
+    ];
+    for (label, numbers, link) in &groups {
+        if numbers.is_empty() {
+            continue;
+        }
+        text.push_str(if spans.is_empty() { " " } else { "  " });
+        text.push_str(label);
+        for number in numbers.iter() {
+            text.push(' ');
+            let start = text.len();
+            text.push_str(&format!("#{number}"));
+            spans.push((start..text.len(), link(*number)));
+        }
+    }
+    (text, spans)
+}
+
+/// 関連の行で、カーソルのbyte位置`col`が指す先。番号の外ならPRを優先して最初の1件。
+pub fn link_at(links: &Links, col: usize) -> Option<Link> {
+    let (_, spans) = link_line(links);
+    spans
+        .iter()
+        .find(|(range, _)| range.contains(&col))
+        .or_else(|| spans.first())
+        .map(|(_, link)| *link)
 }
 
 /// stepのログとしてツリー内に表示する最大行数。
@@ -297,6 +440,8 @@ pub struct View<'a> {
     pub older: &'a [Run],
     pub more: &'a More,
     pub jobs: &'a HashMap<u64, Fetch<Vec<Job>>>,
+    /// 関連のPR・Issue。取得中・失敗・関連なしのrunでは行を出さず、CI欄を静かに保つ。
+    pub links: &'a HashMap<u64, Fetch<Links>>,
     pub logs: &'a HashMap<u64, Fetch<JobLog>>,
     pub expanded: &'a HashSet<Node>,
     pub now: i64,
@@ -518,6 +663,7 @@ const EMPTY: CiLine = CiLine {
     parent: None,
     job: None,
     step: None,
+    links: None,
 };
 
 /// CI欄の行と、行ごとのツリー位置を返す。
@@ -669,6 +815,16 @@ fn run_cells(run: &Run, jobs: Option<&Fetch<Vec<Job>>>, now: i64) -> [String; CO
 
 fn render_jobs(lines: &mut Vec<(String, CiLine)>, view: &View, run: u64) {
     let parent = Some(Node::Run(run));
+    if let Some(Fetch::Loaded(links)) = view.links.get(&run)
+        && *links != Links::default()
+    {
+        let line = CiLine {
+            parent,
+            links: Some(run),
+            ..EMPTY
+        };
+        push(lines, link_line(links).0, line);
+    }
     let message = |text: &str| (format!("    {text}"), CiLine { parent, ..EMPTY });
     let jobs = match view.jobs.get(&run) {
         None | Some(Fetch::Loading) => return lines.push(message("取得中…")),
@@ -704,6 +860,7 @@ fn render_jobs(lines: &mut Vec<(String, CiLine)>, view: &View, run: u64) {
                 parent,
                 job: Some(job.id),
                 step: None,
+                links: None,
             },
         );
         if open {
@@ -743,6 +900,7 @@ fn render_steps(lines: &mut Vec<(String, CiLine)>, view: &View, job: &Job) {
                 parent,
                 job: Some(job.id),
                 step: Some(step.number),
+                links: None,
             },
         );
         if open {
@@ -760,6 +918,7 @@ fn render_log(lines: &mut Vec<(String, CiLine)>, view: &View, job: &Job, step: u
         }),
         job: Some(job.id),
         step: Some(step),
+        links: None,
     };
     let indent = "        ";
     if job.state().is_active() {
@@ -959,6 +1118,7 @@ mod tests {
             actor: Some(Actor {
                 login: "octocat".to_string(),
             }),
+            head_sha: String::new(),
             tag: false,
         }]);
         let jobs = HashMap::from([(1, Fetch::Loaded(sample_jobs()))]);
@@ -974,6 +1134,7 @@ mod tests {
             older: &[],
             more: &More::Exhausted,
             jobs: &jobs,
+            links: &HashMap::new(),
             logs: &logs,
             expanded: &expanded,
             now: parse_timestamp("2030-01-01T00:02:00Z").unwrap(),
@@ -1022,6 +1183,7 @@ mod tests {
             actor: Some(Actor {
                 login: "octocat".to_string(),
             }),
+            head_sha: String::new(),
             tag: false,
         }
     }
@@ -1048,6 +1210,7 @@ mod tests {
             older: &[],
             more: &More::Exhausted,
             jobs: &empty_jobs,
+            links: &HashMap::new(),
             logs: &empty_logs,
             expanded: &expanded,
             now: parse_timestamp("2030-01-01T00:01:00Z").unwrap(),
@@ -1105,6 +1268,7 @@ mod tests {
             older: &[],
             more: &More::Exhausted,
             jobs: &all_jobs,
+            links: &HashMap::new(),
             logs: &empty_logs,
             expanded: &expanded,
             now: 0,
@@ -1183,6 +1347,7 @@ mod tests {
                 older: &older,
                 more,
                 jobs: &empty_jobs,
+                links: &HashMap::new(),
                 logs: &empty_logs,
                 expanded: &expanded,
                 now: 0,
@@ -1222,6 +1387,7 @@ mod tests {
             older: &[],
             more: &More::Available,
             jobs: &empty_jobs,
+            links: &HashMap::new(),
             logs: &empty_logs,
             expanded: &expanded,
             now: 0,
@@ -1251,6 +1417,7 @@ mod tests {
             older: &[],
             more: &More::Exhausted,
             jobs: &empty_jobs,
+            links: &HashMap::new(),
             logs: &empty_logs,
             expanded: &expanded,
             now: 0,
@@ -1337,6 +1504,7 @@ mod tests {
             older: &[],
             more: &More::Exhausted,
             jobs: &empty_jobs,
+            links: &HashMap::new(),
             logs: &empty_logs,
             expanded: &expanded,
             now: 0,
@@ -1349,5 +1517,111 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text.contains("pull_request_review_comment"))
         );
+    }
+
+    #[test]
+    fn links_keep_same_repository_without_duplicates() {
+        let body = r#"{"data":{"repository":{"id":"R1","object":{"associatedPullRequests":{"nodes":[
+            {"number":12,"repository":{"id":"R1"},"closingIssuesReferences":{"nodes":[
+                {"number":3,"repository":{"id":"R1"}},
+                {"number":4,"repository":{"id":"R2"}}]}},
+            {"number":90,"repository":{"id":"R2"},"closingIssuesReferences":{"nodes":[
+                {"number":5,"repository":{"id":"R1"}}]}},
+            {"number":13,"repository":{"id":"R1"},"closingIssuesReferences":{"nodes":[
+                {"number":3,"repository":{"id":"R1"}},
+                {"number":6,"repository":{"id":"R1"}}]}}]}}}}}"#;
+        let links = serde_json::from_str::<LinksResponse>(body).unwrap().links();
+        assert_eq!(
+            links,
+            Links {
+                prs: vec![12, 13],
+                issues: vec![3, 6],
+            }
+        );
+
+        // commitが見つからない、またはPRに属さないcommitでは関連なし。
+        let body = r#"{"data":{"repository":{"id":"R1","object":null}}}"#;
+        let links = serde_json::from_str::<LinksResponse>(body).unwrap().links();
+        assert_eq!(links, Links::default());
+    }
+
+    #[test]
+    fn link_at_opens_number_under_cursor_or_first_pr() {
+        let links = Links {
+            prs: vec![12],
+            issues: vec![3, 45],
+        };
+        let (text, _) = link_line(&links);
+        assert_eq!(text, "  ↳ PR #12  Issue #3 #45");
+        let col = |needle: &str| text.find(needle).unwrap();
+        assert_eq!(link_at(&links, col("#12")), Some(Link::Pr(12)));
+        assert_eq!(link_at(&links, col("#3") + 1), Some(Link::Issue(3)));
+        assert_eq!(link_at(&links, col("#45") + 2), Some(Link::Issue(45)));
+        assert_eq!(link_at(&links, col("Issue")), Some(Link::Pr(12)));
+        assert_eq!(link_at(&links, 0), Some(Link::Pr(12)));
+
+        // PRが無ければIssueだけを出し、番号の外ではIssueを開く。
+        let issues_only = Links {
+            prs: vec![],
+            issues: vec![7],
+        };
+        assert_eq!(link_line(&issues_only).0, "  ↳ Issue #7");
+        assert_eq!(link_at(&issues_only, 0), Some(Link::Issue(7)));
+        assert_eq!(link_at(&Links::default(), 0), None);
+    }
+
+    #[test]
+    fn render_shows_links_only_when_expanded_run_has_them() {
+        let runs = Fetch::Loaded(vec![run(1, "completed", Some("success"), "main", "push")]);
+        let jobs = HashMap::from([(1, Fetch::Loaded(Vec::new()))]);
+        let open = HashSet::from([Node::Run(1)]);
+        let render_with = |links: &HashMap<u64, Fetch<Links>>, expanded: &HashSet<Node>| {
+            render(&View {
+                branch: "main",
+                runs: Some(&runs),
+                older: &[],
+                more: &More::Exhausted,
+                jobs: &jobs,
+                links,
+                logs: &HashMap::new(),
+                expanded,
+                now: 0,
+                rate: None,
+                updated_at: None,
+            })
+        };
+        let links_line = |lines: &[(String, CiLine)]| {
+            lines.iter().find(|(_, line)| line.links.is_some()).cloned()
+        };
+
+        let loaded = HashMap::from([(
+            1,
+            Fetch::Loaded(Links {
+                prs: vec![12],
+                issues: vec![3],
+            }),
+        )]);
+        let lines = render_with(&loaded, &open);
+        let (text, line) = links_line(&lines).unwrap();
+        assert_eq!(text, "  ↳ PR #12  Issue #3");
+        assert_eq!(line.links, Some(1));
+        assert_eq!(line.parent, Some(Node::Run(1)));
+        assert_eq!(line.node, None);
+        // 関連の行はjobの前に置く。
+        let index = lines.iter().position(|(t, _)| *t == text).unwrap();
+        assert_eq!(lines[index + 1].0, "    jobはありません");
+
+        // 取得中・失敗・関連なしでは行を出さない。
+        for fetch in [
+            Fetch::Loading,
+            Fetch::Failed("x".to_string()),
+            Fetch::Loaded(Links::default()),
+        ] {
+            let lines = render_with(&HashMap::from([(1, fetch)]), &open);
+            assert_eq!(links_line(&lines), None);
+        }
+        // 畳んだrunでは出さない。
+        let lines = render_with(&loaded, &HashSet::new());
+        assert_eq!(links_line(&lines), None);
     }
 }
