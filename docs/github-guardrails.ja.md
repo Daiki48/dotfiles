@@ -29,6 +29,13 @@ Git global hook（`~/.config/git/hooks`）が、設定で強制する規則だ�
   （`--body-file`で渡した本文fileも検査する）
 - 保護branchへの直接push、leaseなしのforce push、remote ref・tagの削除、`--no-verify`や
   `core.hooksPath`の上書き、release・repository設定・secret・workflowの手動実行を拒否する
+  - 例外として、repositoryが`main`の`.github/agent-dispatchable-workflows`にfile名を1行ずつ
+    宣言したworkflowだけは、`gh workflow run <file名> --ref main --repo <owner>/<repo>`の形で起動できる。
+    - 起動先が環境変数（`GH_REPO`など）・`gh repo set-default`・cwdに左右されないよう、`--repo`を必須にし、
+      宣言も同じrepositoryのremoteの`main`から`gh api`で読む。
+    - 入力値（`-f`など）、`main`以外のref、環境変数の前置や`env`・`sudo`などのwrapperは受け付けない。
+    - 宣言fileを変えるPRは、agentの`gh pr merge`を拒否し、Daikiがmergeする。agentが自分で許可を広げることはできない。
+    - 読み取り中心の検証workflowだけを宣言し、配備・releaseのworkflowは宣言しない。
 - `gh pr merge`は、PRのcheckがすべて成功している場合だけ許可する
 
 rebase、merge、cherry-pick、stash、conflict解消、読み取りと書き込みを含むcommandの連結は、

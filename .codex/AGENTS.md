@@ -34,7 +34,7 @@ Codex、Claude Code、Antigravity CLIで共有する作業規約。どのエー�
 - 保護branch（main等）へ直接pushしない。lease無しのforce push、remote branch・tagの削除、`--no-verify`などhookの迂回を行わない。
 - PRのmergeは、必要なcheckがすべて成功し、conflictがなく、baseが最新であることを確認してから`gh pr merge`で行う。`--admin`で保護を迂回しない。merge後はmainを同期し、作業worktreeを片付ける。
 - `codex-delivery`や`codex-task`のreceipt・gateは任意の道具であり、通常の作業で必須にしない。
-- CDは既存triggerと権限に従う。merge/pushで起動する既存CDは状態を報告し、manual dispatch、release、production deploy、新規environment approvalは明示依頼なしに実行しない。
+- CDは既存triggerと権限に従う。merge/pushで起動する既存CDは状態を報告し、manual dispatch、release、production deploy、新規environment approvalは明示依頼なしに実行しない。ただし、repositoryが`.github/agent-dispatchable-workflows`で宣言した読み取り中心の検証workflowは、`main`で起動してよい。配備・releaseに当たるworkflowは従来どおり明示依頼が必要。
 - workflowがある場合は固定headの該当Actions checkを待つ。既存のCI起動labelは用途を確認して付与してよい。新label・追加権限・費用・deploy承認は別途許可が必要。
 
 ## risk

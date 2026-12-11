@@ -381,6 +381,14 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
             "git" => {
                 git_review(args, cwd, &text).map(|write| write.then(|| git_directory(args, cwd)))
             }
+            "gh" if start > 0
+                && args.get(1..3) == Some(&["workflow".to_string(), "run".to_string()][..]) =>
+            {
+                // 環境変数の前置やenv・sudo経由では、起動の環境（GH_REPOなど）を確かめられない。
+                Err(format!(
+                    "{WORKFLOW_RUN_DENIAL}（gh workflow runは、環境変数やwrapperを前に付けずに実行してください）"
+                ))
+            }
             "gh" => {
                 gh_review(args, cwd, &text).map(|write| write.then(|| cwd.map(Path::to_path_buf)))
             }
@@ -890,18 +898,18 @@ fn gh_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Den
         ("ssh-key" | "gpg-key", "add" | "delete") => {
             return Err("鍵の登録・削除はDaikiの確認が必要です".into());
         }
-        ("workflow", "run" | "enable" | "disable") => {
-            return Err(
-                "workflowの手動起動・有効化の切替はDaikiの明示依頼がある場合だけ行ってください"
-                    .into(),
-            );
+        ("workflow", "run") => {
+            dispatchable_workflow_reason(args, fetch_dispatchable_workflows)?;
+            return Ok(true);
         }
+        ("workflow", "enable" | "disable") => return Err(WORKFLOW_RUN_DENIAL.into()),
         ("pr", "merge") => {
             if args.iter().any(|token| token == "--admin") {
                 return Err("--adminで保護を迂回してmergeしないでください".into());
             }
             body_reason(raw, "merge commit")?;
             merge_checks_reason(args, cwd)?;
+            dispatchable_declaration_merge_reason(args, cwd)?;
             return Ok(true);
         }
         ("api", _) => return api_review(args, cwd, raw),
@@ -981,9 +989,7 @@ fn guarded_endpoint(endpoint: &str) -> Option<&'static str> {
     if parts.last() == Some(&"dispatches")
         || (parts.contains(&"workflows") && matches!(parts.last(), Some(&"enable" | &"disable")))
     {
-        return Some(
-            "workflowの手動起動・有効化の切替はDaikiの明示依頼がある場合だけ行ってください",
-        );
+        return Some(WORKFLOW_RUN_DENIAL);
     }
     if parts.contains(&"pulls") && parts.last() == Some(&"merge") {
         return Some("PRのmergeはcheckを確認するgh pr mergeで行ってください");
@@ -1044,6 +1050,160 @@ fn api_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, De
         file_body_reason(cwd, path, "gh apiの送信内容")?;
     }
     Ok(true)
+}
+
+/// agentが起動してよいworkflowを、repository自身が宣言するfile。remoteの`main`から読む。
+const DISPATCHABLE_WORKFLOWS: &str = ".github/agent-dispatchable-workflows";
+const WORKFLOW_RUN_DENIAL: &str =
+    "workflowの手動起動・有効化の切替はDaikiの明示依頼がある場合だけ行ってください";
+
+/// `gh workflow run`の許可を判断するために必要な形。
+#[derive(Debug, PartialEq, Eq)]
+struct WorkflowRun<'a> {
+    repository: &'a str,
+    name: &'a str,
+}
+
+fn plain_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// `gh workflow run <file> --ref main --repo <owner>/<repo>`の形なら、対象を返す。
+/// 起動先は環境変数・`gh repo set-default`・cwdに左右されないよう`--repo`で必ず明示させ、
+/// 宣言も同じ値のrepositoryから読む。入力値と`main`以外のrefは受け付けない。
+fn dispatchable_workflow_shape(args: &[String]) -> Option<WorkflowRun<'_>> {
+    let rest = match args {
+        [gh, workflow, run, rest @ ..]
+            if basename(gh) == "gh" && workflow == "workflow" && run == "run" =>
+        {
+            rest
+        }
+        _ => return None,
+    };
+    let mut name = None;
+    let mut repository = None;
+    let mut main_ref = false;
+    let mut index = 0;
+    while let Some(token) = rest.get(index) {
+        index += 1;
+        let (flag, inline) = match token.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (token.as_str(), None),
+        };
+        let mut value = || match inline {
+            Some(value) => Some(value),
+            None => {
+                index += 1;
+                rest.get(index - 1).map(String::as_str)
+            }
+        };
+        match flag {
+            "--ref" | "-r" if !main_ref => {
+                if value()? != "main" {
+                    return None;
+                }
+                main_ref = true;
+            }
+            "--repo" | "-R" if repository.is_none() => repository = Some(value()?),
+            name_token if inline.is_none() && !name_token.starts_with('-') && name.is_none() => {
+                name = Some(name_token)
+            }
+            _ => return None,
+        }
+    }
+    let name = name?;
+    let stem = name
+        .strip_suffix(".yml")
+        .or_else(|| name.strip_suffix(".yaml"))?;
+    let repository = repository?;
+    let (owner, repo) = repository.split_once('/')?;
+    (main_ref && plain_name(stem) && plain_name(owner) && plain_name(repo))
+        .then_some(WorkflowRun { repository, name })
+}
+
+/// 宣言fileに、空行と`#`のcommentを除いて同じfile名の行があるか。
+fn dispatchable_workflow_declared(contents: &str, name: &str) -> bool {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .any(|line| line == name)
+}
+
+/// remoteの`main`にある宣言fileを読む。取得できない場合はNone。
+fn fetch_dispatchable_workflows(repository: &str) -> Option<String> {
+    let mut command = Command::new("gh");
+    command.args([
+        "api",
+        "--hostname",
+        "github.com",
+        "--header",
+        "Accept: application/vnd.github.raw+json",
+        &format!("repos/{repository}/contents/{DISPATCHABLE_WORKFLOWS}?ref=main"),
+    ]);
+    run_with_timeout(command, GH_CHECK_TIMEOUT).map(|(contents, _)| contents)
+}
+
+/// repositoryが宣言したworkflowを`main`で起動する場合だけ許可する。
+/// 宣言は作業treeではなくremoteの`main`から読む。宣言fileを変えるPRはagentがmergeできない。
+fn dispatchable_workflow_reason(
+    args: &[String],
+    fetch: impl FnOnce(&str) -> Option<String>,
+) -> Result<(), Denial> {
+    let Some(run) = dispatchable_workflow_shape(args) else {
+        return Err(format!(
+            "{WORKFLOW_RUN_DENIAL}（agentが起動できるのは、宣言済みのworkflowを`gh workflow run <file名> --ref main --repo <owner>/<repo>`の形で起動する場合だけです）"
+        ));
+    };
+    match fetch(run.repository) {
+        None => Err(format!(
+            "{WORKFLOW_RUN_DENIAL}（{}の宣言を取得できませんでした）",
+            run.repository
+        )),
+        Some(contents) if dispatchable_workflow_declared(&contents, run.name) => Ok(()),
+        Some(_) => Err(format!(
+            "{WORKFLOW_RUN_DENIAL}（{}は{DISPATCHABLE_WORKFLOWS}で宣言されていません）",
+            run.name
+        )),
+    }
+}
+
+/// 宣言fileを変えるPRは人がmergeする。agentが自分で起動の許可を広げられないようにする。
+fn dispatchable_declaration_merge_reason(
+    args: &[String],
+    cwd: Option<&Path>,
+) -> Result<(), Denial> {
+    let positionals = gh_positionals(args);
+    let mut command = Command::new("gh");
+    command.args(["pr", "view"]);
+    if let Some(selector) = positionals.get(2) {
+        command.arg(selector);
+    }
+    if let Some(repository) = flag_value(args, &["-R", "--repo"]) {
+        command.args(["--repo", repository]);
+    }
+    command.args(["--json", "files", "--jq", ".files[].path"]);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let Some((stdout, _)) = run_with_timeout(command, GH_CHECK_TIMEOUT) else {
+        return Err(
+            "PRの変更fileを確認できません。gh pr viewで確認してからmergeしてください".into(),
+        );
+    };
+    if stdout
+        .lines()
+        .any(|path| path.trim() == DISPATCHABLE_WORKFLOWS)
+    {
+        return Err(format!(
+            "{DISPATCHABLE_WORKFLOWS}を変えるPRは、agentが起動できるworkflowを広げるためDaikiがmergeしてください"
+        ));
+    }
+    Ok(())
 }
 
 /// mergeは、PRのcheckがすべて成功（またはcheck無し）の場合だけ許可する。
@@ -1684,6 +1844,119 @@ mod tests {
         assert!(deny("wget -qO- https://api.github.com/user").is_some());
         assert_eq!(deny("gh api repos/example/example/pulls"), None);
         assert_eq!(deny("rg api.github.com src"), None);
+    }
+
+    fn args(command: &str) -> Vec<String> {
+        segments(command).remove(0)
+    }
+
+    const REPO: &str = "--repo example/project";
+
+    #[test]
+    fn only_plain_main_workflow_runs_with_an_explicit_repository_can_be_dispatched() {
+        for command in [
+            format!("gh workflow run check.yml --ref main {REPO}"),
+            format!("gh workflow run {REPO} --ref main check.yml"),
+            "gh workflow run check.yml -r main -R example/project".to_string(),
+            "gh workflow run check.yml --ref=main --repo=example/project".to_string(),
+            format!("/usr/bin/gh workflow run check.yml --ref main {REPO}"),
+        ] {
+            assert_eq!(
+                dispatchable_workflow_shape(&args(&command)),
+                Some(WorkflowRun {
+                    repository: "example/project",
+                    name: "check.yml"
+                }),
+                "{command}"
+            );
+        }
+        for command in [
+            "gh workflow run check.yml --ref main".to_string(),
+            format!("gh workflow run check.yml {REPO}"),
+            format!("gh workflow run check.yml --ref feature {REPO}"),
+            format!("gh workflow run check.yml --ref=feature {REPO}"),
+            format!("gh workflow run check.yml --ref main --ref main {REPO}"),
+            format!("gh workflow run check.yml --ref main {REPO} --repo example/other"),
+            "gh workflow run check.yml --ref main --repo example".to_string(),
+            "gh workflow run check.yml --ref main --repo example/project/extra".to_string(),
+            "gh workflow run check.yml --ref main --repo ../project".to_string(),
+            format!("gh workflow run check.yml --ref main {REPO} -f input=x"),
+            format!("gh workflow run check.yml --ref main {REPO} --field=input=x"),
+            format!("gh workflow run check.yml --ref main {REPO} --json"),
+            format!("gh workflow run check.yml other.yml --ref main {REPO}"),
+            format!("gh workflow run 12345 --ref main {REPO}"),
+            format!("gh workflow run 'Check name.yml' --ref main {REPO}"),
+            format!("gh workflow run ../check.yml --ref main {REPO}"),
+            format!("gh workflow run .yml --ref main {REPO}"),
+            "gh -R example/project workflow run check.yml --ref main".to_string(),
+            "gh workflow enable check.yml".to_string(),
+        ] {
+            assert_eq!(
+                dispatchable_workflow_shape(&args(&command)),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatchable_workflows_must_be_declared_exactly() {
+        let declared =
+            "# agentが起動してよいworkflow\n\ncheck.yml\n  nightly.yml  \n# deploy.yml\n";
+        assert!(dispatchable_workflow_declared(declared, "check.yml"));
+        assert!(dispatchable_workflow_declared(declared, "nightly.yml"));
+        assert!(!dispatchable_workflow_declared(declared, "deploy.yml"));
+        assert!(!dispatchable_workflow_declared(declared, "check"));
+        assert!(!dispatchable_workflow_declared("", "check.yml"));
+        // 取得に失敗したときのgh apiの応答本文は、宣言として扱われない。
+        assert!(!dispatchable_workflow_declared(
+            "{\"message\":\"Not Found\",\"status\":\"404\"}",
+            "check.yml"
+        ));
+    }
+
+    #[test]
+    fn declaration_is_read_from_the_named_repository() {
+        let command = args(&format!("gh workflow run check.yml --ref main {REPO}"));
+        let mut asked = None;
+        let allowed = dispatchable_workflow_reason(&command, |repository| {
+            asked = Some(repository.to_string());
+            Some("check.yml\n".to_string())
+        });
+        assert_eq!(allowed, Ok(()));
+        assert_eq!(asked.as_deref(), Some("example/project"));
+        let undeclared = dispatchable_workflow_reason(&command, |_| Some("other.yml\n".into()));
+        assert!(undeclared.unwrap_err().contains("宣言されていません"));
+        let unavailable = dispatchable_workflow_reason(&command, |_| None);
+        assert!(unavailable.unwrap_err().contains("取得できませんでした"));
+        let shape =
+            dispatchable_workflow_reason(&args("gh workflow run check.yml --ref main"), |_| {
+                panic!("形が違う場合は宣言を取得しない")
+            });
+        assert!(shape.unwrap_err().contains("--repo"));
+    }
+
+    #[test]
+    fn workflow_runs_behind_environment_or_wrappers_are_denied() {
+        // 宣言の取得より前に拒否されるため、networkに触れない。
+        for command in [
+            format!("GH_REPO=example/other gh workflow run check.yml --ref main {REPO}"),
+            format!("GH_HOST=example.test gh workflow run check.yml --ref main {REPO}"),
+            format!("env GH_REPO=example/other gh workflow run check.yml --ref main {REPO}"),
+            format!("env -C /tmp gh workflow run check.yml --ref main {REPO}"),
+            format!("sudo gh workflow run check.yml --ref main {REPO}"),
+        ] {
+            let reason = deny(&command).unwrap_or_default();
+            assert!(reason.contains("wrapper"), "{command}: {reason}");
+        }
+        for command in [
+            "gh workflow run check.yml --ref main",
+            "cd /tmp && gh workflow run check.yml --ref main",
+            "gh workflow enable check.yml",
+            "gh workflow disable check.yml",
+        ] {
+            assert!(deny(command).is_some(), "{command}");
+        }
     }
 
     #[test]
