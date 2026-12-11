@@ -1284,7 +1284,10 @@ mod tests {
     fn fallback_stops_a_target_that_attempts_to_leave_its_process_group() {
         let mut command = Command::new("sh");
         command.args(["-c", "exec setsid sleep 30"]);
-        let output = run_with_limit_config(&mut command, Duration::from_millis(50), 1024, false)
+        // fallbackの後片付けはhost全体の/procを数回走査するため、プロセスの多い端末では
+        // 50msを超える。逃げたsleep 30を止められなければpipeが閉じずTimeoutになるので、
+        // 成功を期待する他のfallbackテストと同じ500msでも検証の強さは変わらない。
+        let output = run_with_limit_config(&mut command, Duration::from_millis(500), 1024, false)
             .expect("setsid helper and its detached child must be reaped");
         assert!(output.status.success());
     }
