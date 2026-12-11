@@ -1,6 +1,11 @@
 local wezterm = require("wezterm")
 local config = {}
 
+-- デスクトップのtmuxへつなぐときのSSHホスト（~/.ssh/configのHost名）
+local remote_host = "daiki-desktop"
+-- デスクトップのtmux mainセッションへattachするコマンド
+local remote_main = { "ssh", "-t", remote_host, "tmux", "new-session", "-A", "-s", "main" }
+
 if wezterm.config_builder then
 	config = wezterm.config_builder()
 end
@@ -39,6 +44,13 @@ config.keys = {
 		action = wezterm.action.SpawnCommandInNewTab({
 			args = { "tmux", "new-session" },
 		}),
+	},
+	-- Ctrl+Shift+D: 新規タブでデスクトップのtmux mainセッションへattach
+	-- タブを閉じてもデスクトップ側のセッションは残る
+	{
+		key = "d",
+		mods = "CTRL|SHIFT",
+		action = wezterm.action.SpawnCommandInNewTab({ args = remote_main }),
 	},
 }
 
@@ -82,6 +94,10 @@ config.launch_menu = {
 	{
 		label = "tmux: 新規セッション",
 		args = { "tmux", "new-session" },
+	},
+	{
+		label = "デスクトップ: tmux main（Ctrl+Shift+D）",
+		args = remote_main,
 	},
 }
 

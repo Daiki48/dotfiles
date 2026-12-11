@@ -325,3 +325,4 @@ Config for CorvusSKK.
 - [Codex guardrailのRust実装](docs/codex-rust-guardrails.ja.md)
 - [disk cleanup運用](docs/clean-disk.ja.md)
 - [動画制作環境の導入手順](docs/video-production.ja.md)
+- [外出先からデスクトップの作業画面を引き継ぐ](docs/remote-dev-session.ja.md)
