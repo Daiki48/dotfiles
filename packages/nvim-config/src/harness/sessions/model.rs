@@ -11,8 +11,17 @@ use crate::harness::ci::model::format_duration;
 /// 終了したセッションを表示する期間（秒）。
 pub const RECENT_SECONDS: i64 = 24 * 60 * 60;
 
-/// 一覧の最大件数。
-const ROW_LIMIT: usize = 20;
+/// 一度に表示する件数。「さらに読み込む」でこの件数ずつ増やす。
+pub const PAGE_SIZE: usize = 10;
+
+/// 一覧の末尾に出す、表示件数を切り替える行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paging {
+    /// 次の`PAGE_SIZE`件を足す。
+    More,
+    /// 最新の`PAGE_SIZE`件だけに戻す。
+    Latest,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
@@ -255,7 +264,7 @@ pub fn within(path: &Path, paths: &[PathBuf]) -> bool {
     paths.is_empty() || paths.iter().any(|p| path.starts_with(p))
 }
 
-/// 起動中を先に、残りを新しい順に並べ、古い終了済みと上限を超えた分を除く。
+/// 起動中を先に、残りを新しい順に並べ、古い終了済みを除く。件数の上限は表示側で扱う。
 pub fn arrange(mut rows: Vec<Row>, now: i64) -> Vec<Row> {
     rows.retain(|r| r.is_live() || now - r.updated <= RECENT_SECONDS);
     rows.sort_by(|a, b| {
@@ -263,8 +272,23 @@ pub fn arrange(mut rows: Vec<Row>, now: i64) -> Vec<Row> {
             .cmp(&a.is_live())
             .then(b.updated.cmp(&a.updated))
     });
-    rows.truncate(ROW_LIMIT);
     rows
+}
+
+/// `total`件のうち`limit`件まで表示するときの末尾の行。
+pub fn paging_lines(total: usize, limit: usize) -> Vec<(String, Paging)> {
+    let shown = total.min(limit);
+    let mut lines = Vec::new();
+    if shown < total {
+        lines.push((
+            format!("  ▸ さらに読み込む（{total}件中{shown}件を表示中）"),
+            Paging::More,
+        ));
+    }
+    if limit > PAGE_SIZE && total > PAGE_SIZE {
+        lines.push((format!("  ▴ 最新{PAGE_SIZE}件のみにする"), Paging::Latest));
+    }
+    lines
 }
 
 /// `$HOME`を`~`に置き換えて表示する。
@@ -450,6 +474,41 @@ mod tests {
                 (Agent::Claude, 60)
             ]
         );
+    }
+
+    #[test]
+    fn arrange_keeps_every_recent_row() {
+        let now = 100_000;
+        let rows = (0..25).map(|i| row(Agent::Codex, now - i, false)).collect();
+        assert_eq!(arrange(rows, now).len(), 25);
+    }
+
+    #[test]
+    fn paging_lines_offer_more_and_latest() {
+        assert!(paging_lines(10, PAGE_SIZE).is_empty());
+        assert_eq!(
+            paging_lines(23, PAGE_SIZE),
+            vec![(
+                "  ▸ さらに読み込む（23件中10件を表示中）".to_string(),
+                Paging::More
+            )]
+        );
+        assert_eq!(
+            paging_lines(23, 20),
+            vec![
+                (
+                    "  ▸ さらに読み込む（23件中20件を表示中）".to_string(),
+                    Paging::More
+                ),
+                ("  ▴ 最新10件のみにする".to_string(), Paging::Latest),
+            ]
+        );
+        assert_eq!(
+            paging_lines(23, 30),
+            vec![("  ▴ 最新10件のみにする".to_string(), Paging::Latest)]
+        );
+        // 件数が減って全件が収まるなら、戻す行も出さない。
+        assert!(paging_lines(8, 20).is_empty());
     }
 
     #[test]

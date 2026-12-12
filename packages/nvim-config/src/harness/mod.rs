@@ -60,6 +60,8 @@ enum Action {
         buf: Option<i32>,
         resume: Option<(Vec<String>, PathBuf)>,
     },
+    /// Sessions欄の表示件数を切り替える行。
+    SessionPage(sessions::model::Paging),
 }
 
 struct State {
@@ -492,10 +494,8 @@ fn render() -> Result<()> {
 
     separate(&mut lines, &mut actions);
     let (session_lines, session_actions) = session_section()?;
-    let count = session_actions
-        .iter()
-        .filter(|a| matches!(a, Some(Action::Session { .. })))
-        .count();
+    // 閉じた見出しには、表示件数ではなく取得した全件数を出す。
+    let count = sessions::snapshot().1.map_or(0, |rows| rows.len());
     push_panel(
         &mut lines,
         &mut actions,
@@ -622,7 +622,7 @@ fn terminal_jobs() -> Vec<(u32, i32)> {
 }
 
 fn session_section() -> Result<(Vec<String>, Vec<Option<Action>>)> {
-    let (all, rows) = sessions::snapshot();
+    let (all, rows, limit) = sessions::snapshot();
     let scope = if all {
         "全ディレクトリ（a でこのリポジトリ）"
     } else {
@@ -642,7 +642,7 @@ fn session_section() -> Result<(Vec<String>, Vec<Option<Action>>)> {
     let jobs = terminal_jobs();
     let home = sessions::home();
     let now = ci::now();
-    for row in &rows {
+    for row in rows.iter().take(limit) {
         let buf = jobs
             .iter()
             .find(|(pid, _)| row.matches_job(*pid))
@@ -654,6 +654,10 @@ fn session_section() -> Result<(Vec<String>, Vec<Option<Action>>)> {
                 .then(|| row.resume_command().map(|cmd| (cmd, row.cwd.clone())))
                 .flatten(),
         }));
+    }
+    for (text, paging) in sessions::model::paging_lines(rows.len(), limit) {
+        lines.push(text);
+        actions.push(Some(Action::SessionPage(paging)));
     }
     Ok((lines, actions))
 }
@@ -789,6 +793,10 @@ fn activate() -> Result<()> {
         Some(Action::Git(GitLine {
             commit: Some(sha), ..
         })) => diff::show_commit(&cwd()?, &sha),
+        Some(Action::SessionPage(paging)) => {
+            sessions::page(paging);
+            render()
+        }
         Some(Action::Session { buf: Some(buf), .. }) => focus_buffer(Buffer::from(buf)),
         Some(Action::Session {
             resume: Some((command, dir)),
@@ -842,6 +850,7 @@ fn expand() -> Result<()> {
         Some(Action::Git(GitLine {
             load_more: true, ..
         })) => git::load_more(),
+        Some(Action::SessionPage(paging)) => sessions::page(paging),
         _ => return Ok(()),
     }
     render()
@@ -854,7 +863,7 @@ fn collapse() -> Result<()> {
             set_open(panel, false);
             render()
         }
-        Some(Action::Session { .. }) => close_panel(Panel::Sessions),
+        Some(Action::Session { .. } | Action::SessionPage(_)) => close_panel(Panel::Sessions),
         Some(Action::Agent(_)) => close_panel(Panel::Agents),
         Some(Action::Pr(_)) => close_panel(Panel::Prs),
         Some(Action::Issue(_)) => close_panel(Panel::Issues),
