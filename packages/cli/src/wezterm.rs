@@ -9,6 +9,12 @@ const JETBRAINS_MONO_NERD_FONT: &str = "JetBrainsMono Nerd Font";
 const NOTO_SANS_MONO_CJK_JP: &str = "Noto Sans Mono CJK JP";
 const JETBRAINS_MONO_ARCHIVE_URL: &str =
     "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.tar.xz";
+const WEZTERM_COPR_NIGHTLY: &str = "wezfurlong/wezterm-nightly";
+const WEZTERM_APT_URI: &str = "https://apt.fury.io/wez/";
+const WEZTERM_APT_GPG_KEY_URL: &str = "https://apt.fury.io/wez/gpg.key";
+const WEZTERM_APT_KEYRING: &str = "/usr/share/keyrings/wezterm-fury.gpg";
+const WEZTERM_APT_SOURCES: &str = "/etc/apt/sources.list.d/wezterm.sources";
+const WEZTERM_APT_NIGHTLY_PACKAGE: &str = "wezterm-nightly";
 
 /// Execute setup for Wezterm
 pub fn setup(distro: &Distro) -> Result<()> {
@@ -38,9 +44,22 @@ fn is_wezterm_installed() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// WezTermのNightly版を導入する（Stableは長期間更新されないため）
 fn wezterm_install(distro: &Distro) -> Result<()> {
     match distro {
         Distro::Ubuntu => {
+            // 公式のAPTリポジトリ（Fury）を登録する
+            let script = format!(
+                "set -o pipefail; \
+                 curl -fsSL '{WEZTERM_APT_GPG_KEY_URL}' \
+                 | sudo gpg --yes --dearmor -o '{WEZTERM_APT_KEYRING}' \
+                 && sudo chmod 644 '{WEZTERM_APT_KEYRING}' \
+                 && printf '%s' \"$1\" | sudo tee '{WEZTERM_APT_SOURCES}' > /dev/null"
+            );
+            let mut repo_cmd = Command::new("bash");
+            repo_cmd.args(["-c", &script, "bash", &wezterm_apt_sources()]);
+            run_command(repo_cmd, "Failed to add the WezTerm APT repository.")?;
+
             let mut update_cmd = Command::new("sudo");
             update_cmd.arg("apt").arg("update");
             run_command(update_cmd, "Failed to run apt update.")?;
@@ -50,16 +69,40 @@ fn wezterm_install(distro: &Distro) -> Result<()> {
                 .arg("apt")
                 .arg("install")
                 .arg("-y")
+                .arg(WEZTERM_APT_NIGHTLY_PACKAGE);
+            run_command(install_cmd, "Failed to install wezterm-nightly.")?;
+        }
+        Distro::Fedora => {
+            let mut copr_cmd = Command::new("sudo");
+            copr_cmd
+                .arg("dnf")
+                .arg("copr")
+                .arg("enable")
+                .arg("-y")
+                .arg(WEZTERM_COPR_NIGHTLY);
+            run_command(copr_cmd, "Failed to enable the WezTerm nightly Copr.")?;
+
+            let mut install_cmd = Command::new("sudo");
+            install_cmd
+                .arg("dnf")
+                .arg("install")
+                .arg("-y")
                 .arg("wezterm");
             run_command(install_cmd, "Failed to install wezterm.")?;
         }
-        Distro::Fedora => {
-            let mut cmd = Command::new("sudo");
-            cmd.arg("dnf").arg("install").arg("-y").arg("https://github.com/wezterm/wezterm/releases/download/20240203-110809-5046fc22/wezterm-20240203_110809_5046fc22-1.fedora42.x86_64.rpm");
-            run_command(cmd, "Failed to install wezterm.")?;
-        }
     }
     Ok(())
+}
+
+/// WezTermのAPTリポジトリ定義（deb822形式）
+fn wezterm_apt_sources() -> String {
+    format!(
+        "Types: deb\n\
+         URIs: {WEZTERM_APT_URI}\n\
+         Suites: *\n\
+         Components: *\n\
+         Signed-By: {WEZTERM_APT_KEYRING}\n"
+    )
 }
 
 fn wezterm_check() -> Result<()> {
@@ -214,7 +257,15 @@ fn install_noto_sans_mono_cjk(distro: &Distro) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{font_face_matches, font_family_matches};
+    use super::{font_face_matches, font_family_matches, wezterm_apt_sources};
+
+    #[test]
+    fn aptリポジトリ定義は公式の鍵束を参照する() {
+        assert_eq!(
+            wezterm_apt_sources(),
+            "Types: deb\nURIs: https://apt.fury.io/wez/\nSuites: *\nComponents: *\nSigned-By: /usr/share/keyrings/wezterm-fury.gpg\n"
+        );
+    }
 
     #[test]
     fn 複数名を持つフォントファミリーを検出できる() {
