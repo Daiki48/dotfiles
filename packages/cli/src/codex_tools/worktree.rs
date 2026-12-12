@@ -2576,7 +2576,7 @@ fn recover(cwd: &Path, task_id: &str, allow_local_origin: bool) -> Result<PathBu
     Ok(PathBuf::from(manifest.worktree))
 }
 
-/// 未反映commit・remote branch・delivery記録がない、明示指定されたtaskだけを終了する。
+/// 未反映commit・delivery記録がなく、remote作業branchが無いか固定headに含まれる、明示指定されたtaskだけを終了する。
 fn retire(
     cwd: &Path,
     task_id: &str,
