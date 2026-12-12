@@ -59,17 +59,17 @@ codex-delivery --help
 
 ## 標準手順
 
-### PRを作成しなかったtaskの明示的な終了
+### 未反映の変更がないtaskの明示的な終了
 
-納品物と必要なIssue記録を保存し、未反映の変更がないtaskは、固定headを指定して自律的に終了できます。未commit変更の破棄は許可しません。
+PRを作成しなかったtask、または`gh pr merge`でmerge済みのtaskのうち、納品物と必要なIssue記録を保存し、未反映の変更がないものは、固定headを指定して自律的に終了できます。未commit変更の破棄は許可しません。
 
 ```sh
 codex-worktree retire --task-id <task-id> --head <40桁SHA>
 ```
 
 親checkoutがcleanで最新のdefault branchと一致し、作業headがその履歴に到達していることが必要です。
-tracked/untracked/ignoredの変更、remote作業branch、delivery receipt/state、未回収の登録済み成果物、別taskのlock、使用中のpathは拒否します。
-既存PRのtaskは引き続き`codex-delivery finish`を使います。検証後はnative Gitのunlock/removeと通常のbranch削除だけを行い、forceやpruneを使いません。
+tracked/untracked/ignoredの変更、固定headに含まれないcommitを持つremote作業branch、delivery receipt/state、未回収の登録済み成果物、別taskのlock、使用中のpathは拒否します。
+remote作業branchの先端が固定headに含まれる場合は終了でき、remote作業branchは削除せずに残します。delivery記録を持つtaskは引き続き`codex-delivery finish`を使います。検証後はnative Gitのunlock/removeとローカルbranchの通常削除だけを行い、forceやpruneを使いません。
 manifestに固定headと`retiring`/`retired`を保存するため、途中停止は同じ指定で再開できます。`doctor`は終了済みをcompletedとして扱います。
 固有データは先に規約どおり退避し、この操作に未コミット変更の破棄を任せないでください。
 
@@ -268,8 +268,8 @@ markerを先に移すため途中失敗時の通常create/cleanupは拒否され
 
 PRが未mergeの間はworktreeを自動削除しません。mergeは必要なcheckの成功、conflictなし、最新baseを確認してから
 `gh pr merge`で行い、merge後は`codex-worktree retire`でworktreeとbranchを片付けます。
-GitHubのrepository設定でAutomatically delete head branchesを有効にすると、merge時にremote作業branchが自動削除され、
-retireが要求するremote作業branchの削除を手作業なしで満たせます。`codex-delivery`の
+merge済みのremote作業branchが残っていてもretireできます。retireはremote作業branchを削除しないため、残したくない場合は
+GitHubのrepository設定でAutomatically delete head branchesを有効にします。`codex-delivery`の
 receipt・gateを使う経路も任意で残しています。
 未commit・未push・dirtyな変更を破壊する操作も実装しません。失敗、timeout、pending、dirty、
 stale、conflict、判定不能の場合はPR・branch・worktreeを保持し、`list`と`doctor`で再開点を
