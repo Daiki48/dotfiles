@@ -18,13 +18,27 @@ use super::ci::now;
 /// 自動更新の間隔（秒）。
 const REFRESH_SECONDS: i64 = 5;
 
-#[derive(Default)]
 struct Sessions {
     cwd: PathBuf,
     all: bool,
     rows: Option<Vec<Row>>,
+    /// 表示する最大件数。
+    limit: usize,
     inflight: bool,
     updated_at: Option<i64>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::new(),
+            all: false,
+            rows: None,
+            limit: model::PAGE_SIZE,
+            inflight: false,
+            updated_at: None,
+        }
+    }
 }
 
 type Message = (PathBuf, bool, Vec<Row>);
@@ -76,6 +90,7 @@ pub fn refresh(cwd: PathBuf) {
         if s.cwd != cwd {
             s.cwd = cwd.clone();
             s.rows = None;
+            s.limit = model::PAGE_SIZE;
         }
         if s.inflight {
             return None;
@@ -140,19 +155,30 @@ pub fn toggle_all() {
     let cwd = SESSIONS.with_borrow_mut(|s| {
         s.all = !s.all;
         s.rows = None;
+        s.limit = model::PAGE_SIZE;
         s.inflight = false;
         s.cwd.clone()
     });
     refresh(cwd);
 }
 
+/// 表示件数を切り替える。行は取得済みのものを使うため、取り直さない。
+pub fn page(paging: model::Paging) {
+    SESSIONS.with_borrow_mut(|s| {
+        s.limit = match paging {
+            model::Paging::More => s.limit + model::PAGE_SIZE,
+            model::Paging::Latest => model::PAGE_SIZE,
+        }
+    });
+}
+
 pub fn home() -> Option<PathBuf> {
     fetch::home_dir()
 }
 
-/// 見出しと各行。`rows`がまだ無ければ`None`。
-pub fn snapshot() -> (bool, Option<Vec<Row>>) {
-    SESSIONS.with_borrow(|s| (s.all, s.rows.clone()))
+/// 表示範囲、全行、表示する最大件数。`rows`がまだ無ければ`None`。
+pub fn snapshot() -> (bool, Option<Vec<Row>>, usize) {
+    SESSIONS.with_borrow(|s| (s.all, s.rows.clone(), s.limit))
 }
 
 /// terminal jobのpidに対応する行。
