@@ -1706,13 +1706,25 @@ fn worktree_records(root: &Path) -> Result<Vec<BTreeMap<String, String>>, Worktr
 }
 
 fn branch_exists(repository: &Repository, branch: &str) -> Result<bool, WorktreeError> {
+    Ok(
+        local_branch_exists(repository, branch)?
+            || remote_branch_tip(repository, branch)?.is_some(),
+    )
+}
+
+fn local_branch_exists(repository: &Repository, branch: &str) -> Result<bool, WorktreeError> {
     let (local_code, _) = git_allow_failure(
         &repository.root,
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
     )?;
-    if local_code == 0 {
-        return Ok(true);
-    }
+    Ok(local_code == 0)
+}
+
+/// originの作業branchの先端を返す。存在しなければNone、確認できなければErr。
+fn remote_branch_tip(
+    repository: &Repository,
+    branch: &str,
+) -> Result<Option<String>, WorktreeError> {
     let remote_ref = format!("refs/heads/{branch}");
     let arguments = [
         "ls-remote",
@@ -1732,7 +1744,34 @@ fn branch_exists(repository: &Repository, branch: &str) -> Result<bool, Worktree
                 .if_empty("originのbranch衝突を確認できません"),
         ));
     }
-    Ok(remote_code == 0)
+    if remote_code == 2 {
+        return Ok(None);
+    }
+    let lines: Vec<&str> = output.stdout.lines().collect();
+    match lines.as_slice() {
+        [line] => match line.split_once('\t') {
+            Some((oid, name)) if name == remote_ref && valid_oid(oid) => Ok(Some(oid.to_string())),
+            _ => Err(error("originの作業branchを安全に解析できません")),
+        },
+        _ => Err(error("originの作業branchを一意に確認できません")),
+    }
+}
+
+/// originの作業branchがないか、その先端が固定headに含まれる場合だけtrueを返す。
+/// 先端のobjectが手元にない場合も、未統合の可能性があるためfalseとする。
+fn remote_branch_within(
+    repository: &Repository,
+    branch: &str,
+    head: &str,
+) -> Result<bool, WorktreeError> {
+    let Some(tip) = remote_branch_tip(repository, branch)? else {
+        return Ok(true);
+    };
+    let (code, _) = git_allow_failure(
+        &repository.root,
+        &["merge-base", "--is-ancestor", &tip, head],
+    )?;
+    Ok(code == 0)
 }
 
 fn create_worktree(
@@ -2148,7 +2187,12 @@ fn diagnose(
                     && (completed_delivery(&manifest)
                         || (manifest.status == "retired"
                             && valid_oid(&manifest.detail)
-                            && !branch_exists(&repository, &manifest.branch)?
+                            && !local_branch_exists(&repository, &manifest.branch)?
+                            && remote_branch_within(
+                                &repository,
+                                &manifest.branch,
+                                &manifest.detail,
+                            )?
                             && matches!(
                                 super::artifacts::validate(
                                     Path::new(&manifest.worktree),
@@ -2532,7 +2576,7 @@ fn recover(cwd: &Path, task_id: &str, allow_local_origin: bool) -> Result<PathBu
     Ok(PathBuf::from(manifest.worktree))
 }
 
-/// 未反映commit・remote branch・delivery記録がない、明示指定されたtaskだけを終了する。
+/// 未反映commit・delivery記録がなく、remote作業branchが無いか固定headに含まれる、明示指定されたtaskだけを終了する。
 fn retire(
     cwd: &Path,
     task_id: &str,
@@ -2591,14 +2635,11 @@ fn retire(
         &repository.root,
         &["merge-base", "--is-ancestor", head, &repository.default_oid],
     )?;
-    let remote_ref = format!("refs/heads/{}", manifest.branch);
-    if !git_stdout(
-        &repository.root,
-        &["ls-remote", "--heads", &repository.origin_url, &remote_ref],
-    )?
-    .is_empty()
-    {
-        return Err(error("remote作業branchが存在するtaskはretireできません"));
+    // remote作業branchは削除しない。先端が固定headに含まれる（defaultへ統合済み）場合だけ残して終了する。
+    if !remote_branch_within(&repository, &manifest.branch, head)? {
+        return Err(error(
+            "remote作業branchに固定headへ含まれないcommitがあるtaskはretireできません",
+        ));
     }
     if super::artifacts::validate(&target, task_id, &repository.common_git_dir)
         .map_err(|e| error(e.to_string()))?
@@ -4601,7 +4642,7 @@ mod tests {
     }
 
     #[test]
-    fn retire_preserves_dirty_ignored_and_remote_branch_tasks() {
+    fn retire_preserves_dirty_ignored_and_unmerged_remote_branch_tasks() {
         let fixture = TemporaryRepository::new();
         for (task, branch) in [
             ("task-dirty", "feat/dirty"),
@@ -4625,14 +4666,44 @@ mod tests {
                 fs::write(target.join("ignored-data"), "unique data").unwrap();
             }
             if task == "task-remote" {
+                // remoteにだけ未統合のcommitを残し、手元の作業branchは固定headへ戻す。
+                fs::write(target.join("README.md"), "remote only\n").unwrap();
+                run_git(&target, &["commit", "-am", "remote only"]);
                 run_git(&target, &["push", "origin", branch]);
+                run_git(&target, &["reset", "--hard", &head]);
             }
-            assert!(
-                retire(&fixture.repository, task, &head, true).is_err(),
-                "{task}"
-            );
+            let result = retire(&fixture.repository, task, &head, true);
+            assert!(result.is_err(), "{task}");
+            if task == "task-remote" {
+                assert!(result.unwrap_err().0.contains("remote作業branch"));
+            }
             assert!(target.exists());
         }
+    }
+
+    #[test]
+    fn retire_keeps_merged_remote_branch_and_completes() {
+        let fixture = TemporaryRepository::new();
+        let target =
+            create_worktree(&fixture.repository, "feat/merged", "task-merged", true).unwrap();
+        let head = git_stdout(&target, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git(&target, &["push", "origin", "feat/merged"]);
+        retire(&fixture.repository, "task-merged", &head, true).unwrap();
+        assert!(!target.exists());
+        let repository = inspect_repository(&fixture.repository, true, false).unwrap();
+        assert_eq!(
+            remote_branch_tip(&repository, "feat/merged").unwrap(),
+            Some(head.clone())
+        );
+        assert!(!local_branch_exists(&repository, "feat/merged").unwrap());
+        assert_eq!(
+            diagnose(&fixture.repository, Some("task-merged"), true).unwrap()[0].1,
+            "completed"
+        );
+        retire(&fixture.repository, "task-merged", &head, true).unwrap();
     }
 
     #[test]
