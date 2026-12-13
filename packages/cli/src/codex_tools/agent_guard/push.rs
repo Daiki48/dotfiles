@@ -344,6 +344,8 @@ mod tests {
             "git push origin",
             "git add example && git commit -m example && git push -u origin feat/x",
             "git commit -m example && git push",
+            "git -C . commit -m example && git -C . push origin feat/x",
+            "git -C . -C . status && git -C . push",
             "git status && git push origin HEAD:refs/heads/feat/x",
         ] {
             let result = inspect(cmd);
@@ -356,6 +358,9 @@ mod tests {
             "git commit -m example && git push origin v1.2.3",
             "git tag v1 && git push origin v1",
             "git switch main && git push",
+            "git -C . switch main && git -C . push",
+            "git -C . -c push.followTags=true push origin feat/x",
+            "git -C $DIR push origin feat/x",
             "git config push.followTags true && git push origin feat/x",
             "git remote set-url origin elsewhere && git push origin feat/x",
             "git commit -m example && git push origin HEAD:refs/heads/main",

@@ -64,6 +64,21 @@ struct Review {
     writes: Vec<(Vec<String>, Option<PathBuf>)>,
 }
 
+/// 設定を変更せず、固定の作業場所だけを指定したGit操作を識別する。
+fn plain_git_subcommand(args: &[String]) -> Option<&str> {
+    let mut rest = args.get(1..)?;
+    while let [flag, path, tail @ ..] = rest {
+        if flag != "-C" {
+            break;
+        }
+        if path.contains(['$', '`', '*', '?', '[', '{', '~']) {
+            return None;
+        }
+        rest = tail;
+    }
+    rest.first().map(String::as_str)
+}
+
 /// `git -C <path>`を反映した操作対象のdirectory。
 fn git_directory(args: &[String], cwd: Option<&Path>) -> Option<PathBuf> {
     let mut directory = cwd.map(Path::to_path_buf);
@@ -381,7 +396,7 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
         let plain_git = start == 0 && basename(program) == "git";
         let safe_before_push = plain_git
             && matches!(
-                args.get(1).map(String::as_str),
+                plain_git_subcommand(args),
                 Some("status" | "diff" | "log" | "show" | "add" | "commit")
             )
             && !args.iter().any(|arg| arg.starts_with("--output"))
@@ -612,11 +627,7 @@ fn git_review(
             Ok(true)
         }
         "push" => {
-            if !plain
-                || !args[1..index]
-                    .chunks(2)
-                    .all(|pair| matches!(pair, [flag, _] if flag == "-C"))
-            {
+            if !plain || plain_git_subcommand(args) != Some("push") {
                 return Err(
                     "送信先や設定が変わる可能性があります。変更後にpushだけを単独で実行してください".into(),
                 );
