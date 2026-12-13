@@ -129,10 +129,11 @@ pub(super) fn review(
         }
         _ => return Err(UNKNOWN.into()),
     };
+    // shell展開を伴わない文字に限る。先頭の+はオプション検査で拒否済み。
     if !plain_name(remote)
         || !spec
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._/:".contains(c))
+            .all(|c| c.is_alphanumeric() || "-._/:@+".contains(c))
     {
         return Err(UNKNOWN.into());
     }
@@ -217,6 +218,10 @@ pub(super) fn review(
             d
         }
     };
+    let target = format!("refs/heads/{destination}");
+    if run_git(cwd, &["check-ref-format", "--normalize", &target]).as_ref() != Some(&target) {
+        return Err(UNKNOWN.into());
+    }
     if protected_branch(cwd, remote, destination) {
         return Err(format!(
             "保護branch（{destination}）へ直接pushせず、作業branchからPRを経由してください"
@@ -338,6 +343,15 @@ mod tests {
         ] {
             assert_eq!(check(args, None, None), Ok(false));
         }
+        for branch in ["feature/@user", "feature/a+b", "feature/更新"] {
+            git(&["update-ref", &format!("refs/heads/{branch}"), &oid]);
+            assert_eq!(check(&format!("origin {branch}"), None, None), Ok(false));
+            assert_eq!(
+                check(&format!("origin HEAD:refs/heads/{branch}"), None, None),
+                Ok(false)
+            );
+            assert!(check(&format!("origin +{branch}"), None, None).is_err());
+        }
         let inspect = |cmd| super::super::review_command(cmd, Some(&dir));
         for cmd in [
             "git push",
@@ -413,6 +427,9 @@ mod tests {
         for args in [
             "origin HEAD:refs/tags/v1.2.3",
             "origin HEAD:tags/v1.2.3",
+            "origin HEAD:refs/heads/feat//x",
+            "origin HEAD:refs/heads/feat/../main",
+            "origin HEAD:refs/heads/$BRANCH",
             "origin v1.2.3:refs/heads/other",
             "origin missing",
             "origin +v1.2.3-staging.1",
