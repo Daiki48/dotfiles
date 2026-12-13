@@ -56,13 +56,24 @@ tag名全体と照合します。空行と`#`で始まる行は無視します�
   同名のlocal tagを1件だけ新規作成する場合に限ります。実際のpush URLからGitHubのowner/repoを解決し、
   同じrepositoryの既存tagと宣言を`gh api`で確認します。作業treeの宣言は使用しません。
 - 宣言がない、取得できない、正規表現が不正、送り元・送り先が不明、または既存tagへのpushなら拒否します。
-  remoteとrefを明示し、設定の上書きや他の書き込みと分けて実行してください。
-  tagのforce・削除・複数ref、`--tags`、`--mirror`、`--follow-tags`、`push.followTags=true`も拒否します。
+  tagの作成とpushは分け、remoteとrefを明示します。既存tagと宣言の読み取りに失敗すると各1回だけ再照合します。
+  tagのforce・削除・複数ref、`--tags`、`--mirror`、`--follow-tags`、設定による暗黙のtag送信も拒否します。
+  `push.followTags=true`の環境では`--no-follow-tags`で暗黙の送信を無効にできます。
 - 有効な宣言に一致しない新規tag（例 `v1.2.3`）と`gh release create`は操作ごとに確認します。
   [Claude Code](https://code.claude.com/docs/en/hooks)は`permissionDecision: "ask"`、
   [Antigravity CLI](https://antigravity.google/docs/hooks/)は保存済み許可を使わない`decision: "force_ask"`です。
   [Codex](https://developers.openai.com/codex/hooks/)のPreToolUseは`ask`未対応のため拒否し、Daikiが実行します。
 - `gh release edit`、`delete`、`upload`、`delete-asset`と、`gh api`でのref・release変更は拒否します。
+
+### 自律実行と再開
+
+- 作業branchへの`git commit -m example && git push origin feat/x`は、各操作の検査に通れば実行できます。
+  `push.default`が`simple`または`current`で、remote固有のpush refspecがなければ同名branchへのpushでrefを省略できます。
+  push URLが1件だけのremoteを使います。remoteも省略する場合は、登録がoriginだけでpush先の上書きがないことを確認します。
+  判定できない場合は設定変更とpushを分け、送信先を確認して`git push origin HEAD:refs/heads/feat/x`のように明示します。
+- Staging配備を任された場合はrepositoryの手順に従い、検証済みcommitと既存の版、実行中の配備から次の版を決めます。
+  pushの成否が不明ならremoteのtagとActionsを照合し、送信済みの操作を重ねず監視を再開します。
+  失敗時は原因を解消して再検証し、既存tagの削除・付け替えは行いません。
 
 <a id="github-write-examples"></a>
 

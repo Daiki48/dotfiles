@@ -32,6 +32,9 @@ Codex、Claude Code、Antigravity CLIで共有する作業規約。どのエー�
 - commit・PR・Issue・コメントにAIの署名、生成表記、sessionリンクを含めない。コミットは一つの意味ある変更とその回帰テストをgitmojiと短い一行で表す。
 - rebase、merge、cherry-pick、stash、コンフリクト解消などのローカル操作は自分の判断で行う。作業branchの更新が必要なら`--force-with-lease`を使う。
 - 保護branch（main等）へ直接pushしない。lease無しのforce push、remote branch・tagの削除、`--no-verify`などhookの迂回を行わない。
+- 作業branchのpushで送信先が曖昧なら、remoteと`HEAD:refs/heads/<作業branch>`を明示する。暗黙のtag送信は`--no-follow-tags`で抑える。連結した操作を検査できない場合は分けて再検査し、許可範囲内で続行する。
+- Staging配備を任されたtaskでは、対象repositoryの手順とremoteの`main`の`.github/agent-pushable-tags`を確認する。検証済みcommit、既存tag、進行中の配備を照合し、必要性・時期・次の版を自分で判断する。宣言内の未使用tagを1件だけ作成し、作成とpushは分ける。宣言だけで配備の委任とはみなさない。
+- 送信結果が不明ならremoteのrefと対象commit、Actionsの状態を確認し、送信済みなら監視を再開する。未送信を確認できた場合だけ原因を解消して再試行する。配備失敗時は原因を調べ、委任範囲で修正・再検証する。既存tagは付け替えず、別commitの配備には新しい版を使う。宣言の取得失敗や不一致を理由に許可を広げない。正式tag・Release作成は操作ごとにDaikiの確認を受け、確認非対応の環境ではDaikiが実行する。
 - PRのmergeは、必要なcheckがすべて成功し、conflictがなく、baseが最新であることを確認してから`gh pr merge`で行う。`--admin`で保護を迂回しない。merge後はmainを同期し、作業worktreeを片付ける。
 - `codex-delivery`や`codex-task`のreceipt・gateは任意の道具であり、通常の作業で必須にしない。
 - CDは既存triggerと権限に従う。merge/pushで起動する既存CDは状態を報告し、manual dispatch、release、production deploy、新規environment approvalは明示依頼なしに実行しない。ただし、repositoryが`.github/agent-dispatchable-workflows`で宣言した読み取り中心の検証workflowは、`main`で起動してよい。配備・releaseに当たるworkflowは従来どおり明示依頼が必要。
