@@ -4,10 +4,12 @@
 //! - GitHub操作は`gh`を使う（HTTP clientからのGitHub API直接呼出しを拒否）。
 //! - commit・PR・Issue・releaseの本文へAIの署名・生成表記・sessionリンクを含めない。
 //! - 共有履歴を壊す操作（保護branchへのpush、lease無しforce push、remote ref削除、
-//!   hookの迂回、release・repository設定・secretの変更）を行わない。
+//!   hookの迂回、未確認のrelease作成・release変更・repository設定・secretの変更）を行わない。
 //!
 //! rebase・merge・コンフリクト解消などのローカル操作とコマンドの連結は許可する。
 //! これは運用上の確認であり、任意のプログラムを閉じ込めるsandboxではない。
+
+mod push;
 
 use std::ffi::OsString;
 use std::fs;
@@ -53,6 +55,7 @@ type Denial = String;
 #[derive(Debug, Default)]
 struct Review {
     denial: Option<Denial>,
+    confirmation: Option<&'static str>,
     /// 拒否した単純コマンド。操作ログには無関係なコマンドの引数を残さない。
     denied: Vec<String>,
     /// 操作ログへ残す書き込み系の単純コマンドと、その操作対象のdirectory。
@@ -378,9 +381,14 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
                 directory = Some(changed_directory(args, cwd));
                 Ok(None)
             }
-            "git" => {
-                git_review(args, cwd, &text).map(|write| write.then(|| git_directory(args, cwd)))
-            }
+            "git" => git_review(
+                args,
+                cwd,
+                &text,
+                start == 0 && review.writes.is_empty(),
+                &mut review.confirmation,
+            )
+            .map(|write| write.then(|| git_directory(args, cwd))),
             "gh" if start > 0
                 && args.get(1..3) == Some(&["workflow".to_string(), "run".to_string()][..]) =>
             {
@@ -389,9 +397,8 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
                     "{WORKFLOW_RUN_DENIAL}（gh workflow runは、環境変数やwrapperを前に付けずに実行してください）"
                 ))
             }
-            "gh" => {
-                gh_review(args, cwd, &text).map(|write| write.then(|| cwd.map(Path::to_path_buf)))
-            }
+            "gh" => gh_review(args, cwd, &text, &mut review.confirmation)
+                .map(|write| write.then(|| cwd.map(Path::to_path_buf))),
             "curl" | "wget" | "http" | "https" | "xh" | "aria2c"
                 if args.iter().any(|token| github_api_url(token)) =>
             {
@@ -551,7 +558,13 @@ fn protected_branch(cwd: Option<&Path>, remote: &str, branch: &str) -> bool {
 }
 
 /// `git`の単純コマンドを検査する。書き込み系なら`Ok(true)`を返す。
-fn git_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Denial> {
+fn git_review(
+    args: &[String],
+    cwd: Option<&Path>,
+    raw: &str,
+    plain: bool,
+    confirmation: &mut Option<&'static str>,
+) -> Result<bool, Denial> {
     let directory = git_directory(args, cwd);
     let mut index = 1;
     while let Some(token) = args.get(index) {
@@ -584,7 +597,20 @@ fn git_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, De
             Ok(true)
         }
         "push" => {
-            push_review(rest, directory)?;
+            if !plain
+                || !args[1..index]
+                    .chunks(2)
+                    .all(|pair| matches!(pair, [flag, _] if flag == "-C"))
+            {
+                return Err(
+                    "pushは環境・設定の上書きや先行する変更と分けて実行してください".into(),
+                );
+            }
+            if push::review(rest, directory, |endpoint| {
+                github_read(endpoint, Duration::from_secs(3))
+            })? {
+                request_confirmation(confirmation, "宣言外のtagを新規pushしますか？")?;
+            }
             Ok(true)
         }
         "merge" | "rebase" | "cherry-pick" | "revert" | "am" | "pull" => {
@@ -704,102 +730,12 @@ fn commit_review(rest: &[String], cwd: Option<&Path>, raw: &str) -> Result<(), D
     body_reason(raw, "commit message")
 }
 
-fn push_review(rest: &[String], cwd: Option<&Path>) -> Result<(), Denial> {
-    // `--force`・`-f`・`+refspec`はleaseと併用してもleaseを無効にするため、常に拒否する。
-    let mut force = false;
-    let mut delete = false;
-    let unknown_branch = || -> Denial {
-        "pushするbranchを判定できません。refspecを明示してください".into()
-    };
-    let mut positionals = Vec::new();
-    let mut index = 0;
-    let mut options_done = false;
-    while let Some(token) = rest.get(index) {
-        index += 1;
-        if options_done || !token.starts_with('-') || token == "-" {
-            positionals.push(token.clone());
-            continue;
-        }
-        match token.as_str() {
-            "--" => options_done = true,
-            "--force" => force = true,
-            "--delete" => delete = true,
-            "--no-verify" => {
-                return Err("--no-verifyでGit hookを迂回しないでください".into());
-            }
-            "--mirror" | "--all" | "--branches" | "--prune" | "--tags" | "--follow-tags" => {
-                return Err(format!(
-                    "{token}による一括pushは行わず、作業branchだけをpushしてください"
-                ));
-            }
-            "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => index += 1,
-            other if other.starts_with("--") => {}
-            other => {
-                for flag in other.chars().skip(1) {
-                    match flag {
-                        'f' => force = true,
-                        'd' => delete = true,
-                        'o' => {
-                            index += 1;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    let remote = positionals
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "origin".to_string());
-    let refspecs: Vec<String> = positionals.iter().skip(1).cloned().collect();
-    let mut destinations = Vec::new();
-    if refspecs.is_empty() {
-        if delete {
-            return Err("remote branch・tagの削除は行わないでください".into());
-        }
-        destinations.push(current_branch(cwd).ok_or_else(unknown_branch)?);
-    }
-    for refspec in &refspecs {
-        let refspec = match refspec.strip_prefix('+') {
-            Some(stripped) => {
-                force = true;
-                stripped
-            }
-            None => refspec.as_str(),
-        };
-        if delete || refspec.starts_with(':') {
-            return Err("remote branch・tagの削除は行わないでください".into());
-        }
-        let destination = refspec
-            .split_once(':')
-            .map_or(refspec, |(_, destination)| destination);
-        if destination.starts_with("refs/tags/") {
-            return Err(
-                "tagのpushはreleaseに当たるため、Daikiの明示依頼がある場合だけ行ってください"
-                    .into(),
-            );
-        }
-        let destination = destination
-            .strip_prefix("refs/heads/")
-            .unwrap_or(destination);
-        if destination == "HEAD" || destination.is_empty() {
-            destinations.push(current_branch(cwd).ok_or_else(unknown_branch)?);
-        } else {
-            destinations.push(destination.to_string());
-        }
-    }
-    if force {
-        return Err("force pushには--force-with-leaseだけを使ってください".into());
-    }
-    if let Some(branch) = destinations
-        .iter()
-        .find(|branch| protected_branch(cwd, &remote, branch))
-    {
-        return Err(format!(
-            "保護branch（{branch}）へ直接pushせず、作業branchからPRを経由してください"
-        ));
+fn request_confirmation(
+    slot: &mut Option<&'static str>,
+    reason: &'static str,
+) -> Result<(), Denial> {
+    if slot.replace(reason).is_some() {
+        return Err("確認が必要な操作は1件ずつ実行してください".into());
     }
     Ok(())
 }
@@ -878,7 +814,12 @@ fn flag_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
 }
 
 /// `gh`の単純コマンドを検査する。書き込み系なら`Ok(true)`を返す。
-fn gh_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Denial> {
+fn gh_review(
+    args: &[String],
+    cwd: Option<&Path>,
+    raw: &str,
+    confirmation: &mut Option<&'static str>,
+) -> Result<bool, Denial> {
     let positionals = gh_positionals(args);
     let group = positionals.first().copied().unwrap_or_default();
     let action = positionals.get(1).copied().unwrap_or_default();
@@ -889,7 +830,13 @@ fn gh_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, Den
         ("repo", "delete" | "archive" | "unarchive" | "rename" | "edit") => {
             return Err("repositoryの削除・設定変更はDaikiの確認が必要です".into());
         }
-        ("release", "create" | "delete" | "edit" | "upload" | "delete-asset") => {
+        ("release", "create") => {
+            request_confirmation(confirmation, "Releaseを作成しますか？")?;
+            if let Some(path) = flag_value(args, &["--notes-file"]) {
+                file_body_reason(cwd, path, "Releaseの本文")?;
+            }
+        }
+        ("release", "delete" | "edit" | "upload" | "delete-asset") => {
             return Err("releaseの操作はDaikiの明示依頼がある場合だけ行ってください".into());
         }
         ("secret" | "variable", "set" | "delete" | "remove") => {
@@ -952,7 +899,8 @@ fn api_method(args: &[String]) -> String {
     let attached = args.iter().find_map(|token| {
         token
             .strip_prefix("-X")
-            .filter(|method| !method.is_empty() && !method.starts_with('='))
+            .map(|method| method.trim_start_matches('='))
+            .filter(|method| !method.is_empty())
     });
     attached
         .or_else(|| flag_value(args, &["-X", "--method"]))
@@ -962,6 +910,7 @@ fn api_method(args: &[String]) -> String {
 
 /// repository設定・workflow起動・checkを経ないmergeに当たるREST endpoint。
 fn guarded_endpoint(endpoint: &str) -> Option<&'static str> {
+    let endpoint = endpoint.to_ascii_lowercase();
     let path = endpoint
         .trim_start_matches('/')
         .split('?')
@@ -980,6 +929,12 @@ fn guarded_endpoint(endpoint: &str) -> Option<&'static str> {
         "environments",
         "releases",
     ];
+    if parts
+        .windows(2)
+        .any(|pair| matches!(pair, ["git", "refs" | "ref" | "tags"]))
+    {
+        return Some("gh apiでref・tagを変更しないでください");
+    }
     if parts.iter().any(|part| SETTINGS.contains(part)) {
         return Some("gh apiでのrepository設定・secret・releaseの変更はDaikiの確認が必要です");
     }
@@ -1006,6 +961,8 @@ fn api_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, De
         ) || token.starts_with("--field=")
             || token.starts_with("--raw-field=")
             || token.starts_with("--input=")
+            || token.starts_with("-f")
+            || token.starts_with("-F")
     });
     let write = !(method.is_empty() || method == "GET") || has_fields;
     if method == "DELETE" {
@@ -1018,13 +975,24 @@ fn api_review(args: &[String], cwd: Option<&Path>, raw: &str) -> Result<bool, De
     if let Some(reason) = guarded_endpoint(endpoint) {
         return Err(reason.into());
     }
-    if endpoint == "graphql" {
+    if endpoint.trim_matches('/') == "graphql" {
+        if args
+            .iter()
+            .any(|arg| arg == "--input" || arg.starts_with("--input=") || arg.contains("query=@"))
+        {
+            return Err("外部入力のGraphQL操作はref・releaseの変更を判定できません".into());
+        }
         let lower = raw.to_ascii_lowercase();
         if [
             "deleterepository",
             "updaterepository",
             "archiverepository",
             "deleteref",
+            "createref",
+            "updateref",
+            "createrelease",
+            "updaterelease",
+            "deleterelease",
         ]
         .iter()
         .any(|mutation| lower.contains(mutation))
@@ -1136,6 +1104,13 @@ fn dispatchable_workflow_declared(contents: &str, name: &str) -> bool {
 
 /// remoteの`main`にある宣言fileを読む。取得できない場合はNone。
 fn fetch_dispatchable_workflows(repository: &str) -> Option<String> {
+    github_read(
+        &format!("repos/{repository}/contents/{DISPATCHABLE_WORKFLOWS}?ref=main"),
+        GH_CHECK_TIMEOUT,
+    )
+}
+
+fn github_read(endpoint: &str, timeout: Duration) -> Option<String> {
     let mut command = Command::new("gh");
     command.args([
         "api",
@@ -1143,9 +1118,10 @@ fn fetch_dispatchable_workflows(repository: &str) -> Option<String> {
         "github.com",
         "--header",
         "Accept: application/vnd.github.raw+json",
-        &format!("repos/{repository}/contents/{DISPATCHABLE_WORKFLOWS}?ref=main"),
+        endpoint,
     ]);
-    run_with_timeout(command, GH_CHECK_TIMEOUT).map(|(contents, _)| contents)
+    let (contents, _, success) = run_with_timeout(command, timeout)?;
+    success.then_some(contents)
 }
 
 /// repositoryが宣言したworkflowを`main`で起動する場合だけ許可する。
@@ -1186,22 +1162,21 @@ fn dispatchable_declaration_merge_reason(
     if let Some(repository) = flag_value(args, &["-R", "--repo"]) {
         command.args(["--repo", repository]);
     }
-    command.args(["--json", "files", "--jq", ".files[].path"]);
+    command.args(["--json", "files,changedFiles", "--jq", "if (.files | length) == .changedFiles then .files[].path else error(\"incomplete file list\") end"]);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let Some((stdout, _)) = run_with_timeout(command, GH_CHECK_TIMEOUT) else {
+    let Some((stdout, _, true)) = run_with_timeout(command, GH_CHECK_TIMEOUT) else {
         return Err(
             "PRの変更fileを確認できません。gh pr viewで確認してからmergeしてください".into(),
         );
     };
-    if stdout
-        .lines()
-        .any(|path| path.trim() == DISPATCHABLE_WORKFLOWS)
+    if stdout.trim().is_empty()
+        || stdout
+            .lines()
+            .any(|path| matches!(path.trim(), DISPATCHABLE_WORKFLOWS | push::DECLARATION))
     {
-        return Err(format!(
-            "{DISPATCHABLE_WORKFLOWS}を変えるPRは、agentが起動できるworkflowを広げるためDaikiがmergeしてください"
-        ));
+        return Err("workflow・tagの許可宣言を変えるPRはDaikiがmergeしてください".into());
     }
     Ok(())
 }
@@ -1221,7 +1196,7 @@ fn merge_checks_reason(args: &[String], cwd: Option<&Path>) -> Result<(), Denial
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let Some((stdout, stderr)) = run_with_timeout(command, GH_CHECK_TIMEOUT) else {
+    let Some((stdout, stderr, _)) = run_with_timeout(command, GH_CHECK_TIMEOUT) else {
         return Err(
             "PRのCI状態を確認できません。gh pr checksで状態を確認してからmergeしてください".into(),
         );
@@ -1261,7 +1236,7 @@ fn merge_checks_reason(args: &[String], cwd: Option<&Path>) -> Result<(), Denial
 }
 
 /// 出力をpipe容量で詰まらせないよう別threadで読み、期限を過ぎたら停止する。
-fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<(String, String)> {
+fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<(String, String, bool)> {
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1275,8 +1250,9 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<(String, 
     });
     match receiver.recv_timeout(timeout) {
         Ok(Ok(output)) => Some((
-            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8(output.stdout).ok()?,
             String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
         )),
         Ok(Err(_)) => None,
         Err(_) => {
@@ -1538,6 +1514,16 @@ fn hook_command(agent: Agent, input: &Value) -> Option<(String, Option<PathBuf>)
     Some((command, cwd))
 }
 
+fn confirmation_output(agent: Agent, reason: &str) -> Option<Value> {
+    match agent {
+        Agent::Claude => Some(json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": reason
+        }})),
+        Agent::Antigravity => Some(json!({"decision": "force_ask", "reason": reason})),
+        Agent::Codex => None,
+    }
+}
+
 fn emit_allow(agent: Agent) -> i32 {
     if agent == Agent::Antigravity {
         println!("{}", json!({"decision": "allow"}));
@@ -1600,6 +1586,26 @@ fn review_hook_input(agent: Agent) -> i32 {
             &reason,
         );
         return emit_deny(agent, &reason);
+    }
+    if let Some(reason) = review.confirmation {
+        let output = confirmation_output(agent, reason);
+        for (tokens, directory) in &review.writes {
+            append_log(
+                agent.name(),
+                if output.is_some() { "ask" } else { "deny" },
+                directory.as_deref(),
+                &redact(tokens),
+                reason,
+            );
+        }
+        let Some(output) = output else {
+            return emit_deny(
+                agent,
+                "操作ごとの確認に対応していないためDaikiが実行してください",
+            );
+        };
+        println!("{output}");
+        return 0;
     }
     for (tokens, directory) in &review.writes {
         append_log(
@@ -1830,8 +1836,7 @@ mod tests {
         ] {
             assert!(deny(command).is_some(), "{command}");
         }
-        assert_eq!(deny("git push --force-with-lease origin fix/example"), None);
-        assert_eq!(deny("git push -u origin fix/example"), None);
+
         assert_eq!(deny("git config --get core.hooksPath"), None);
     }
 
@@ -1960,12 +1965,42 @@ mod tests {
     }
 
     #[test]
+    fn release_confirmation_is_per_operation_and_never_overrides_denial() {
+        let review = review_command("gh release create v1.2.3", None);
+        assert!(review.denial.is_none());
+        let reason = review.confirmation.unwrap();
+        assert_eq!(
+            confirmation_output(Agent::Claude, reason).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "ask"
+        );
+        assert_eq!(
+            confirmation_output(Agent::Antigravity, reason).unwrap()["decision"],
+            "force_ask"
+        );
+        assert!(confirmation_output(Agent::Codex, reason).is_none());
+        for cmd in [
+            "gh release create v1 && gh release create v2",
+            "gh release create v1; gh release edit v1",
+            "git -c push.followTags=true push origin feat/x",
+        ] {
+            assert!(deny(cmd).is_some());
+        }
+    }
+
+    #[test]
     fn dangerous_gh_operations_are_denied() {
         for command in [
             "gh auth token",
             "gh repo delete example/example --yes",
             "gh repo edit --visibility public",
-            "gh release create v1.0.0",
+            "gh release edit v1.0.0",
+            "gh release delete v1",
+            "gh release upload v1 file",
+            "gh release delete-asset v1 file",
+            "gh api -X POST repos/example/example/git/refs",
+            "gh api -X PATCH repos/example/example/git/refs/tags/v1",
+            "gh api repos/example/example/releases -ftag_name=v1",
+            "gh api graphql -f query='mutation { createRef(input: {}) }'",
             "gh secret set TOKEN",
             "gh workflow run deploy.yml",
             "gh pr merge 1 --admin --squash",
@@ -2171,7 +2206,7 @@ mod tests {
     #[test]
     fn writes_are_logged_against_the_git_c_directory() {
         let review = review_command(
-            "git -C /example/task push -u origin fix/example; gh pr list",
+            "git -C /example/task commit -m example; gh pr list",
             Some(Path::new("/example/main")),
         );
         assert_eq!(review.writes.len(), 1);

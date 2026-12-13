@@ -28,7 +28,7 @@ Git global hook（`~/.config/git/hooks`）が、設定で強制する規則だ�
 - commit message、Issue・PRの本文とcommentにAI署名・生成表記・sessionリンクを含めない
   （`--body-file`で渡した本文fileも検査する）
 - 保護branchへの直接push、leaseなしのforce push、remote ref・tagの削除、`--no-verify`や
-  `core.hooksPath`の上書き、release・repository設定・secret・workflowの手動実行を拒否する
+  `core.hooksPath`の上書き、releaseの変更・repository設定・secretの変更・workflowの手動実行を拒否する
   - 例外として、repositoryが`main`の`.github/agent-dispatchable-workflows`にfile名を1行ずつ
     宣言したworkflowだけは、`gh workflow run <file名> --ref main --repo <owner>/<repo>`の形で起動できる。
     - 起動先が環境変数（`GH_REPO`など）・`gh repo set-default`・cwdに左右されないよう、`--repo`を必須にし、
@@ -41,6 +41,28 @@ Git global hook（`~/.config/git/hooks`）が、設定で強制する規則だ�
 rebase、merge、cherry-pick、stash、conflict解消、読み取りと書き込みを含むcommandの連結は、
 各エージェントの安全機構（Claude Code auto mode、Codex auto-review、Antigravity auto mode）に任せます。
 ローカルguardは運用上の検査であり、hookを通らないprogramやdesktop appのGitHub連携は対象外です。
+
+## tagの新規pushとReleaseの作成
+
+確認なしでpushできるStaging tagは、push先のremoteの`main`にある
+`.github/agent-pushable-tags`で宣言します。Rustの`regex`形式で1行に1つ書き、
+tag名全体と照合します。空行と`#`で始まる行は無視します。宣言を変えるPRはDaikiがmergeします。
+
+```text
+^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-staging\.[1-9][0-9]*$
+```
+
+- `git push origin v1.2.3-staging.1`と`git push origin refs/tags/v1.2.3-staging.1`は、
+  同名のlocal tagを1件だけ新規作成する場合に限ります。実際のpush URLからGitHubのowner/repoを解決し、
+  同じrepositoryの既存tagと宣言を`gh api`で確認します。作業treeの宣言は使用しません。
+- 宣言がない、取得できない、正規表現が不正、送り元・送り先が不明、または既存tagへのpushなら拒否します。
+  remoteとrefを明示し、設定の上書きや他の書き込みと分けて実行してください。
+  tagのforce・削除・複数ref、`--tags`、`--mirror`、`--follow-tags`、`push.followTags=true`も拒否します。
+- 有効な宣言に一致しない新規tag（例 `v1.2.3`）と`gh release create`は操作ごとに確認します。
+  [Claude Code](https://code.claude.com/docs/en/hooks)は`permissionDecision: "ask"`、
+  [Antigravity CLI](https://antigravity.google/docs/hooks/)は保存済み許可を使わない`decision: "force_ask"`です。
+  [Codex](https://developers.openai.com/codex/hooks/)のPreToolUseは`ask`未対応のため拒否し、Daikiが実行します。
+- `gh release edit`、`delete`、`upload`、`delete-asset`と、`gh api`でのref・release変更は拒否します。
 
 <a id="github-write-examples"></a>
 

@@ -414,7 +414,7 @@ fn cleanup_gh_snapshots(root: &Path, now_nanos: u128) -> Result<(), String> {
     Ok(())
 }
 
-fn github_repository_from_url(remote: &str) -> Option<String> {
+pub(super) fn github_repository_from_url(remote: &str) -> Option<String> {
     let mut url = remote.trim().trim_end_matches('/');
     let prefixes = [
         "https://github.com/",
