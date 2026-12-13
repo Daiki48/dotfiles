@@ -56,10 +56,27 @@ type Denial = String;
 struct Review {
     denial: Option<Denial>,
     confirmation: Option<&'static str>,
+    /// 先行コマンドでpush先・ref・Git設定が変わり得る場合は、別の呼び出しで再評価する。
+    push_context_changed: bool,
     /// 拒否した単純コマンド。操作ログには無関係なコマンドの引数を残さない。
     denied: Vec<String>,
     /// 操作ログへ残す書き込み系の単純コマンドと、その操作対象のdirectory。
     writes: Vec<(Vec<String>, Option<PathBuf>)>,
+}
+
+/// 設定を変更せず、固定の作業場所だけを指定したGit操作を識別する。
+fn plain_git_subcommand(args: &[String]) -> Option<&str> {
+    let mut rest = args.get(1..)?;
+    while let [flag, path, tail @ ..] = rest {
+        if flag != "-C" {
+            break;
+        }
+        if path.contains(['$', '`', '*', '?', '[', '{', '~']) {
+            return None;
+        }
+        rest = tail;
+    }
+    rest.first().map(String::as_str)
 }
 
 /// `git -C <path>`を反映した操作対象のdirectory。
@@ -376,6 +393,14 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
         let cwd = directory.as_deref();
         // 署名・秘密情報の検査は、このコマンドのtoken（heredoc本文を含む）だけを対象にする。
         let text = args.join("\n");
+        let plain_git = start == 0 && basename(program) == "git";
+        let safe_before_push = plain_git
+            && matches!(
+                plain_git_subcommand(args),
+                Some("status" | "diff" | "log" | "show" | "add" | "commit")
+            )
+            && !args.iter().any(|arg| arg.starts_with("--output"))
+            && !text.contains(['$', '`', '>', '<']);
         let result = match basename(program) {
             "cd" | "pushd" => {
                 directory = Some(changed_directory(args, cwd));
@@ -385,7 +410,8 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
                 args,
                 cwd,
                 &text,
-                start == 0 && review.writes.is_empty(),
+                plain_git && !review.push_context_changed,
+                !review.writes.is_empty(),
                 &mut review.confirmation,
             )
             .map(|write| write.then(|| git_directory(args, cwd))),
@@ -425,6 +451,9 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
             }
             _ => Ok(None),
         };
+        if !safe_before_push && !matches!(basename(program), "cd" | "pushd") {
+            review.push_context_changed = true;
+        }
         match result {
             Err(reason) => {
                 review.denial = Some(reason);
@@ -563,6 +592,7 @@ fn git_review(
     cwd: Option<&Path>,
     raw: &str,
     plain: bool,
+    after_write: bool,
     confirmation: &mut Option<&'static str>,
 ) -> Result<bool, Denial> {
     let directory = git_directory(args, cwd);
@@ -597,17 +627,13 @@ fn git_review(
             Ok(true)
         }
         "push" => {
-            if !plain
-                || !args[1..index]
-                    .chunks(2)
-                    .all(|pair| matches!(pair, [flag, _] if flag == "-C"))
-            {
+            if !plain || plain_git_subcommand(args) != Some("push") {
                 return Err(
-                    "pushは環境・設定の上書きや先行する変更と分けて実行してください".into(),
+                    "送信先や設定が変わる可能性があります。変更後にpushだけを単独で実行してください".into(),
                 );
             }
-            if push::review(rest, directory, |endpoint| {
-                github_read(endpoint, Duration::from_secs(3))
+            if push::review(rest, directory, after_write, |endpoint| {
+                github_read(endpoint, Duration::from_millis(1800))
             })? {
                 request_confirmation(confirmation, "宣言外のtagを新規pushしますか？")?;
             }
