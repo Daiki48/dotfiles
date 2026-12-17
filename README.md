@@ -209,7 +209,7 @@ Small, preselected excerpts prefer the local gpt-oss:20b helper for identifier-b
 or a one-sentence explanation. Larger contexts and cross-file reasoning go directly to Luna
 xhigh, which also handles fallback and scoped independent review. The main agent owns
 requirements, implementation, integration, and acceptance. The helper sends only the excerpt
-to local Ollama; The local model receives no shell tools or Codex conversation history.
+to local llama-server; The local model receives no shell tools or Codex conversation history.
 See [ローカルgpt-oss運用](docs/codex-local-model.ja.md) for limits, setup, and validation.
 Subagents inherit the parent runtime permissions, so role-local sandbox settings are not treated
 as a security boundary. The single-writer contract and explicit no-mutation instructions are the

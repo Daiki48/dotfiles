@@ -1,6 +1,6 @@
 # Codexからローカルgpt-ossを使う
 
-親のモデルと推論段階はCodexの有効な設定に従う。ローカルgpt-ossは任意の補助手段で、利用準備と結果確認を含めた効果がある場合だけ使う。native explorer/reviewerはLuna xhighを維持し、限定した読み取り作業をOllamaのgpt-oss:20bへ渡せる。Qwenへの自動振り分けは行わない。Codex CLI 0.154.0ではrole設定だけで親と異なるmodel_providerを適用できなかったため、native subagentではなく固定loopback APIを呼ぶPython helperを使用する。
+親のモデルと推論段階はCodexの有効な設定に従う。ローカルgpt-ossは任意の補助手段で、利用準備と結果確認を含めた効果がある場合だけ使う。native explorer/reviewerはLuna xhighを維持し、限定した読み取り作業をllama-serverのgpt-oss:20bへ渡せる。Qwenへの自動振り分けは行わない。Codex CLI 0.154.0ではrole設定だけで親と異なるmodel_providerを適用できなかったため、native subagentではなく固定loopback APIを呼ぶPython helperを使用する。
 
 ## 役割と推論段階
 
@@ -30,7 +30,7 @@ inspectは質問内に判定する主張を順序付きで明示し、--checks 1
 返り値のmodel、effort、status、findings、usage、elapsed_secondsで利用モデルと結果を確認できる。行番号と引用はhelperが原文から再構成する。引用された内容が主張を裏付けるかは親が確認する。
 不正な入力・出力、busy、timeout、生成上限、接続エラー、abstainはstatus=fallback、exit 2。helper自身はクラウドを呼ばず、親が直接引き取るか、独立調査が有効ならLuna xhigh explorerへ引き継ぐ。同じ依頼をローカルで繰り返さない。成功した結果をLunaへ二重委譲しない。
 
-固定127.0.0.1:11434以外へ接続せず、proxyとredirectを拒否する。会話履歴、ツール、認証情報を送らず、モデル出力のコードは実行しない。秘密情報を資料から除く最終責任は呼び出す親が持つ。
+llama-server側でモデル名を `gpt-oss:20b`、コンテキストを16,384トークンに設定する。接続先は `http://127.0.0.1:18080/v1/chat/completions` に固定し、proxyとredirectを拒否する。会話履歴、ツール、認証情報を送らず、モデル出力のコードは実行しない。秘密情報を資料から除く最終責任は呼び出す親が持つ。
 
 ## 新規セッションへの反映
 

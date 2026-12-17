@@ -70,16 +70,18 @@ class LocalModelTests(unittest.TestCase):
         settings, roles = run.load_settings()
         for effort in ("low", "medium", "high"):
             chosen = run.select_effort(settings, "inspect", effort)
-            for payload in [{"done": True, "done_reason": "length"},
-                            {"done": False}, [], {"done": True, "message": None},
-                            {"done": True, "message": {"tool_calls": [{"name": "shell"}]}}]:
+            good = {"finish_reason": "stop", "message": {"content": "{}"}}
+            for payload in [[], {}, {"choices": []}, {"choices": [good, good]},
+                            {"choices": [{**good, "finish_reason": "length"}]},
+                            {"choices": [{**good, "message": None}]},
+                            {"choices": [{**good, "message": {"content": "{}", "tool_calls": [{}]}}]}]:
                 with patch.object(run.urllib.request, "build_opener") as factory:
                     response = factory.return_value.open.return_value.__enter__.return_value
                     response.read.return_value = json.dumps(payload).encode()
                     with self.assertRaises(run.Fallback):
                         run.infer("inspect", "挙動", "return 0", chosen, roles)
                     body = json.loads(factory.return_value.open.call_args.args[0].data)
-                    self.assertEqual(body["think"], effort)
+                    self.assertEqual(body["reasoning_effort"], effort)
                     self.assertEqual(body["model"], "gpt-oss:20b")
                     self.assertNotIn("tools", body)
 
@@ -166,15 +168,19 @@ class LocalModelTests(unittest.TestCase):
         with patch.object(run.urllib.request, "build_opener") as factory:
             response = factory.return_value.open.return_value.__enter__.return_value
             response.read.return_value = json.dumps(
-                {"done": True, "message": {"content": '{"abstain":false,"line_ids":[1]}'}}).encode()
-            run.infer("extract", "portの行", "port=3000", settings, roles)
+                {"choices": [{"finish_reason": "stop", "message": {
+                    "content": '{"abstain":false,"line_ids":[1]}'}}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).encode()
+            _, usage = run.infer("extract", "portの行", "port=3000", settings, roles)
+            self.assertEqual(usage, {"input_tokens": 10, "output_tokens": 5})
             request = factory.return_value.open.call_args.args[0]
             body = json.loads(request.data)
-            self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
+            self.assertEqual(request.full_url, "http://127.0.0.1:18080/v1/chat/completions")
             self.assertNotIn("tools", body)
             self.assertEqual(len(body["messages"]), len(roles["extract_examples"]) + 2)
-            self.assertEqual(body["think"], "low")
-            self.assertEqual(body["options"]["num_ctx"], 16384)
+            self.assertEqual(body["reasoning_effort"], "low")
+            self.assertEqual(body["max_tokens"], 2048)
+            self.assertEqual(body["response_format"]["json_schema"]["schema"], run.EXTRACT_SCHEMA)
             self.assertEqual(factory.call_args.args[0].proxies, {})
 
     def test_redirect_is_refused(self):
