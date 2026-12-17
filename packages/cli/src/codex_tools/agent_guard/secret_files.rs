@@ -252,6 +252,10 @@ fn split_redirects(args: &[String]) -> Vec<String> {
 /// tokenに含まれるcommand置換の中身。二重引用符の中でも展開されるため個別に調べる。
 fn substitutions(token: &str) -> Vec<&str> {
     let mut found = Vec::new();
+    // heredoc本文（改行を含むtoken）はMarkdownのbackquote等を含む文書であり、command置換として扱わない。
+    if token.contains('\n') {
+        return found;
+    }
     if let Some(start) = token.find("$(") {
         let inner = &token[start + 2..];
         found.push(inner.rfind(')').map_or(inner, |end| &inner[..end]));

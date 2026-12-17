@@ -2208,6 +2208,11 @@ mod tests {
         assert!(deny("cd terraform && terraform state pull > /tmp/x").is_some());
         assert!(deny("cd secrets").is_none());
         assert!(deny("bash -c 'ls terraform.tfstate'").is_none());
+        // Markdown本文のbackquoteはcommand置換ではない。
+        let body = "gh issue comment 1 --body-file - <<'EOF'\n`gcloud secrets versions access` と `terraform state pull` は止める\nEOF";
+        assert!(deny(body).is_none());
+        let file = "cat > /tmp/body.md <<'EOF'\n`terraform output -raw x` の説明\nEOF";
+        assert!(deny(file).is_none());
         assert!(deny("value=\"$(terraform state pull)\"; echo \"$value\"").is_some());
         assert!(deny("test -f .env.production && git ls-files '*.rs' | xargs wc -l").is_none());
         assert!(deny("printf '%s\\n' .env.production | xargs cat").is_some());
