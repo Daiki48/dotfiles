@@ -74,7 +74,8 @@ commandの連結やrebase・merge・conflict解消は制限しません（[GitHu
 - 止めないもの：`ls`・`stat`・`find`（`-exec`なし）・`git status`などのmetadata確認、`terraform plan`等の`-var-file`指定、
   存在しないpath（`jq '.key'`のようなfilter）、heredoc本文やURL。
 - 限界：任意のprogramやscriptからの読み取り、名前を含まない再帰検索（`grep -r`でdirectoryを指定する等）、`env -C`・`env -S`による移動や文字列実行、
-  追跡済みfileへ未commitで加えた値、Antigravityのfile読み取りtool、Codexのshell以外の読み取りは防げません。アクセス制御の境界ではなく、事故を防ぐ柵です。秘密をローカルに常設しないことと併用してください。
+  追跡済みfileへ未commitで加えた値、`[...]`を使うglob、`bash -c`の中の`xargs`へ渡した名前、Antigravityのfile読み取りtool、
+  Codexのshell以外の読み取りは防げません。単一引用符内の`$(...)`も検査対象として扱うため、その文字列そのものの検索は止まります。アクセス制御の境界ではなく、事故を防ぐ柵です。秘密をローカルに常設しないことと併用してください。
 
 ## 性能と品質保証
 

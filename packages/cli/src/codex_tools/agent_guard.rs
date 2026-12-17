@@ -388,6 +388,16 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
             return;
         }
         let start = command_start(&tokens);
+        // `value="$(terraform state pull)"`のように、代入側のcommand置換も検査する。
+        if let Some(reason) = secret_files::substitution_reason(
+            &tokens[..start],
+            directory.as_deref(),
+            &mut secret_listed,
+        ) {
+            review.denial = Some(reason);
+            review.denied = tokens;
+            return;
+        }
         let Some(program) = tokens.get(start) else {
             continue;
         };
@@ -2198,6 +2208,8 @@ mod tests {
         assert!(deny("cd terraform && terraform state pull > /tmp/x").is_some());
         assert!(deny("cd secrets").is_none());
         assert!(deny("bash -c 'ls terraform.tfstate'").is_none());
+        assert!(deny("value=\"$(terraform state pull)\"; echo \"$value\"").is_some());
+        assert!(deny("test -f .env.production && git ls-files '*.rs' | xargs wc -l").is_none());
         assert!(deny("printf '%s\\n' .env.production | xargs cat").is_some());
         assert!(deny("docker compose --env-file .env.development up -d").is_none());
 
