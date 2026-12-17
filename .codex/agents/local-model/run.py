@@ -16,7 +16,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-ENDPOINT = "http://127.0.0.1:11434/api/chat"
+ENDPOINT = "http://127.0.0.1:18080/v1/chat/completions"
 LINE_IDS = {"type": "array", "minItems": 1, "maxItems": 12,
             "items": {"type": "integer", "minimum": 1}}
 SCHEMA = {
@@ -173,8 +173,9 @@ def source_lines(excerpt):
 
 
 def infer(role, question, excerpt, settings, roles, path="source", start=1):
+    schema = {"extract": EXTRACT_SCHEMA, "inspect": INSPECT_SCHEMA, "summarize": SCHEMA}[role]
     payload = {
-        "model": settings["model"], "stream": False, "think": settings["effort"], "keep_alive": "10m",
+        "model": settings["model"], "stream": False, "reasoning_effort": settings["effort"],
         "messages": [] if role == "inspect" else [
             {"role": "system", "content": roles["system"] + "\n" + roles[role]},
             *roles[role + "_examples"],
@@ -183,9 +184,8 @@ def infer(role, question, excerpt, settings, roles, path="source", start=1):
                  "source": {str(i): line for i, line in enumerate(source_lines(excerpt), 1)}},
                 ensure_ascii=False)},
         ],
-        "format": EXTRACT_SCHEMA if role == "extract" else (INSPECT_SCHEMA if role == "inspect" else SCHEMA),
-        "options": {"num_ctx": settings["num_ctx"], "num_predict": settings["num_predict"],
-                    "temperature": 0, "seed": 0},
+        "response_format": {"type": "json_schema", "json_schema": {"name": role, "schema": schema}},
+        "max_tokens": settings["num_predict"], "temperature": 0, "seed": 0,
     }
     if role == "inspect":
         # 比較評価と同じ、行番号付きコード・真偽判定・説明の形式を維持する。
@@ -207,15 +207,21 @@ def infer(role, question, excerpt, settings, roles, path="source", start=1):
     result = json.loads(raw)
     if not isinstance(result, dict):
         raise Fallback("invalid_response_object")
-    if result.get("done") is not True or result.get("done_reason") == "length":
+    choices = result.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise Fallback("invalid_choices")
+    if choices[0].get("finish_reason") != "stop":
         raise Fallback("incomplete_response")
-    message = result.get("message", {})
-    if not isinstance(message, dict):
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         raise Fallback("invalid_message_object")
-    if message.get("tool_calls"):
+    if message.get("tool_calls") or message.get("function_call"):
         raise Fallback("unexpected_tool_call")
+    usage = result.get("usage", {})
+    if not isinstance(usage, dict):
+        raise Fallback("invalid_usage")
     return json.loads(message["content"]), {
-        "input_tokens": result.get("prompt_eval_count"), "output_tokens": result.get("eval_count")
+        "input_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens")
     }
 
 
