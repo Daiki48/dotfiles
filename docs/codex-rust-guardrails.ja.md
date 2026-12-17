@@ -61,6 +61,20 @@ commandの連結やrebase・merge・conflict解消は制限しません（[GitHu
 追加しません。`codex-delivery`も同じ固定済みの認証経路だけを使用します。helper用の一時GH設定は、GitHub CLIが
 移行時に生成する`config.yml`を含めて所有者・mode・link数・size・名前を検証し、短いTTL後に回収します。
 
+## 秘密ファイルの読み取り防止
+
+エージェントが本番のtfvars・env・Terraform state・CLIの認証情報を誤って表示し、値がモデル提供元や作業ログへ渡る事故を防ぐため、
+`block-git-write`はshellコマンドと、Claude Codeのfile操作tool（Read・Edit・MultiEdit・Write・NotebookEdit・Grep）を検査します。
+判定は`agent_guard/secret_files.rs`にあります。
+
+- 止めるもの：`*.tfvars`、`.env`・`*.env`・`.env.<名前>`（`example`・`development`・`local`・`test`等を除く）、鍵・証明書file、
+  `secrets/`配下のうちGitで追跡されていないfile。Terraformのstate・plan、gcloud・wrangler・ghなどのCLI認証情報は、追跡の有無にかかわらず止めます。
+- 値を表示するcommand：`gcloud secrets versions access`、`terraform state pull`、`terraform show -json`、`terraform output -json/-raw`、`terraform console`。
+- 止めないもの：`ls`・`stat`・`find`（`-exec`なし）・`git status`などのmetadata確認、`terraform plan`等の`-var-file`指定、
+  存在しないpath（`jq '.key'`のようなfilter）、heredoc本文やURL。
+- 限界：任意のprogramやscriptからの読み取り、名前を含まない再帰検索（`grep -r`でdirectoryを指定する等）、Antigravityのfile読み取りtool、
+  Codexのshell以外の読み取りは防げません。アクセス制御の境界ではなく、事故を防ぐ柵です。秘密をローカルに常設しないことと併用してください。
+
 ## 性能と品質保証
 
 通常経路ではPython interpreterを起動せず、release binaryを直接起動します。CIはRust unit/integration test、

@@ -10,6 +10,7 @@
 //! これは運用上の確認であり、任意のプログラムを閉じ込めるsandboxではない。
 
 mod push;
+mod secret_files;
 
 use std::ffi::OsString;
 use std::fs;
@@ -391,6 +392,13 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
         };
         let args = &tokens[start..];
         let cwd = directory.as_deref();
+        if !matches!(basename(program), "cd" | "pushd")
+            && let Some(reason) = secret_files::command_reason(args, cwd)
+        {
+            review.denial = Some(reason);
+            review.denied = tokens;
+            return;
+        }
         // 署名・秘密情報の検査は、このコマンドのtoken（heredoc本文を含む）だけを対象にする。
         let text = args.join("\n");
         let plain_git = start == 0 && basename(program) == "git";
@@ -1540,6 +1548,25 @@ fn hook_command(agent: Agent, input: &Value) -> Option<(String, Option<PathBuf>)
     Some((command, cwd))
 }
 
+/// Claude Codeのfile操作tool（Read・Edit・Write・NotebookEdit・Grep）が対象とするpath。
+fn file_tool_path(agent: Agent, input: &Value) -> Option<(String, Option<PathBuf>)> {
+    if agent != Agent::Claude {
+        return None;
+    }
+    let pointer = match input["tool_name"].as_str()? {
+        "Read" | "Edit" | "MultiEdit" | "Write" => "/tool_input/file_path",
+        "NotebookEdit" => "/tool_input/notebook_path",
+        "Grep" => "/tool_input/path",
+        _ => return None,
+    };
+    let path = input.pointer(pointer)?.as_str()?.to_string();
+    let cwd = input["cwd"]
+        .as_str()
+        .filter(|cwd| !cwd.is_empty())
+        .map(PathBuf::from);
+    Some((path, cwd))
+}
+
 fn confirmation_output(agent: Agent, reason: &str) -> Option<Value> {
     match agent {
         Agent::Claude => Some(json!({"hookSpecificOutput": {
@@ -1598,6 +1625,13 @@ fn review_hook_input(agent: Agent) -> i32 {
     let Ok(input) = serde_json::from_slice::<Value>(&input) else {
         return emit_deny(agent, "hook入力のJSONを解析できません");
     };
+    if let Some((path, cwd)) = file_tool_path(agent, &input) {
+        if let Some(reason) = secret_files::path_reason(&path, cwd.as_deref()) {
+            append_log(agent.name(), "deny", cwd.as_deref(), &path, &reason);
+            return emit_deny(agent, &reason);
+        }
+        return emit_allow(agent);
+    }
     let Some((command, cwd)) = hook_command(agent, &input) else {
         // shell以外のtoolや形式外の入力は対象外。
         return emit_allow(agent);
@@ -2146,6 +2180,33 @@ mod tests {
                 &json!({"toolCall": {"name": "read_file"}})
             ),
             None
+        );
+    }
+
+    #[test]
+    fn secret_files_are_checked_through_shells_and_file_tools() {
+        assert!(deny("cat .env.production").is_some());
+        assert!(deny("git status && bash -c 'head -n 1 terraform.tfvars'").is_some());
+        assert!(deny("echo $(gcloud secrets versions access latest --secret=x)").is_some());
+        assert!(deny("cd terraform && terraform state pull > /tmp/x").is_some());
+        assert!(deny("cd secrets").is_none());
+        assert!(deny("docker compose --env-file .env.development up -d").is_none());
+
+        let read = |tool: &str, key: &str, path: &str| {
+            let input = json!({"tool_name": tool, "tool_input": {key: path}, "cwd": "/example"});
+            file_tool_path(Agent::Claude, &input)
+        };
+        assert_eq!(
+            read("Read", "file_path", "/example/a.tfvars"),
+            Some(("/example/a.tfvars".into(), Some(PathBuf::from("/example"))))
+        );
+        assert!(read("NotebookEdit", "notebook_path", "/example/a.ipynb").is_some());
+        assert!(read("Grep", "path", "/example").is_some());
+        assert!(read("Bash", "command", "ls").is_none());
+        let codex = json!({"tool_name": "Read", "tool_input": {"file_path": "/x"}});
+        assert!(file_tool_path(Agent::Codex, &codex).is_none());
+        assert!(
+            secret_files::path_reason("/example/.config/gcloud/credentials.db", None).is_some()
         );
     }
 
