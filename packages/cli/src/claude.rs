@@ -485,8 +485,14 @@ mod tests {
         let once = result.clone();
         merge_settings(&mut result, &template).unwrap();
         assert_eq!(result, once);
-        assert_eq!(result["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        // 個人のhookを残し、Bashとfile操作toolの共通guardを1件ずつ加える。
+        assert_eq!(result["hooks"]["PreToolUse"].as_array().unwrap().len(), 3);
         assert_eq!(result["hooks"]["PreToolUse"][0], local);
+        assert_eq!(result["hooks"]["PreToolUse"][1]["matcher"], "^Bash$");
+        assert_eq!(
+            result["hooks"]["PreToolUse"][2]["matcher"],
+            "^(Read|Edit|MultiEdit|Write|NotebookEdit|Grep)$"
+        );
         assert_eq!(result["model"], "example");
         assert_eq!(
             result["permissions"]["deny"],

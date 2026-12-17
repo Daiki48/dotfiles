@@ -83,6 +83,10 @@
       {
         "matcher": "^Bash$",
         "hooks": [{ "type": "command", "command": "\"$HOME/.codex/hooks/block-git-write\" --claude" }]
+      },
+      {
+        "matcher": "^(Read|Edit|MultiEdit|Write|NotebookEdit|Grep)$",
+        "hooks": [{ "type": "command", "command": "\"$HOME/.codex/hooks/block-git-write\" --claude" }]
       }
     ],
     "Stop": [
