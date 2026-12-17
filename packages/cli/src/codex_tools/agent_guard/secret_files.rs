@@ -103,10 +103,12 @@ fn name_kind(name: &str) -> Option<Kind> {
     {
         return Some(Kind::Always("認証情報file"));
     }
-    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"].contains(&name)
-        || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"].contains(&name) {
+        return Some(Kind::Always("SSHの秘密鍵"));
+    }
+    if [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
     {
         return Some(Kind::UnlessTracked("鍵・証明書file"));
     }
