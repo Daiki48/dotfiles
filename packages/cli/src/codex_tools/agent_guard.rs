@@ -382,6 +382,7 @@ fn changed_directory(args: &[String], cwd: Option<&Path>) -> PathBuf {
 
 fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut Review) {
     let mut directory = cwd;
+    let mut secret_listed = false;
     for tokens in segments(command) {
         if review.denial.is_some() {
             return;
@@ -393,7 +394,7 @@ fn review_into(command: &str, cwd: Option<PathBuf>, depth: usize, review: &mut R
         let args = &tokens[start..];
         let cwd = directory.as_deref();
         if !matches!(basename(program), "cd" | "pushd")
-            && let Some(reason) = secret_files::command_reason(args, cwd)
+            && let Some(reason) = secret_files::command_reason(args, cwd, &mut secret_listed)
         {
             review.denial = Some(reason);
             review.denied = tokens;
@@ -1548,23 +1549,27 @@ fn hook_command(agent: Agent, input: &Value) -> Option<(String, Option<PathBuf>)
     Some((command, cwd))
 }
 
-/// Claude Codeのfile操作tool（Read・Edit・Write・NotebookEdit・Grep）が対象とするpath。
-fn file_tool_path(agent: Agent, input: &Value) -> Option<(String, Option<PathBuf>)> {
+/// Claude Codeのfile操作tool（Read・Edit・Write・NotebookEdit・Grep）が対象とするpathとglob。
+fn file_tool_path(agent: Agent, input: &Value) -> Option<(Vec<String>, Option<PathBuf>)> {
     if agent != Agent::Claude {
         return None;
     }
-    let pointer = match input["tool_name"].as_str()? {
-        "Read" | "Edit" | "MultiEdit" | "Write" => "/tool_input/file_path",
-        "NotebookEdit" => "/tool_input/notebook_path",
-        "Grep" => "/tool_input/path",
+    let pointers: &[&str] = match input["tool_name"].as_str()? {
+        "Read" | "Edit" | "MultiEdit" | "Write" => &["/tool_input/file_path"],
+        "NotebookEdit" => &["/tool_input/notebook_path"],
+        "Grep" => &["/tool_input/path", "/tool_input/glob"],
         _ => return None,
     };
-    let path = input.pointer(pointer)?.as_str()?.to_string();
+    let paths = pointers
+        .iter()
+        .filter_map(|pointer| input.pointer(pointer)?.as_str())
+        .map(String::from)
+        .collect();
     let cwd = input["cwd"]
         .as_str()
         .filter(|cwd| !cwd.is_empty())
         .map(PathBuf::from);
-    Some((path, cwd))
+    Some((paths, cwd))
 }
 
 fn confirmation_output(agent: Agent, reason: &str) -> Option<Value> {
@@ -1625,10 +1630,12 @@ fn review_hook_input(agent: Agent) -> i32 {
     let Ok(input) = serde_json::from_slice::<Value>(&input) else {
         return emit_deny(agent, "hook入力のJSONを解析できません");
     };
-    if let Some((path, cwd)) = file_tool_path(agent, &input) {
-        if let Some(reason) = secret_files::path_reason(&path, cwd.as_deref()) {
-            append_log(agent.name(), "deny", cwd.as_deref(), &path, &reason);
-            return emit_deny(agent, &reason);
+    if let Some((paths, cwd)) = file_tool_path(agent, &input) {
+        for path in &paths {
+            if let Some(reason) = secret_files::path_reason(path, cwd.as_deref()) {
+                append_log(agent.name(), "deny", cwd.as_deref(), path, &reason);
+                return emit_deny(agent, &reason);
+            }
         }
         return emit_allow(agent);
     }
@@ -2190,6 +2197,8 @@ mod tests {
         assert!(deny("echo $(gcloud secrets versions access latest --secret=x)").is_some());
         assert!(deny("cd terraform && terraform state pull > /tmp/x").is_some());
         assert!(deny("cd secrets").is_none());
+        assert!(deny("bash -c 'ls terraform.tfstate'").is_none());
+        assert!(deny("printf '%s\\n' .env.production | xargs cat").is_some());
         assert!(deny("docker compose --env-file .env.development up -d").is_none());
 
         let read = |tool: &str, key: &str, path: &str| {
@@ -2198,8 +2207,16 @@ mod tests {
         };
         assert_eq!(
             read("Read", "file_path", "/example/a.tfvars"),
-            Some(("/example/a.tfvars".into(), Some(PathBuf::from("/example"))))
+            Some((
+                vec!["/example/a.tfvars".into()],
+                Some(PathBuf::from("/example"))
+            ))
         );
+        let grep =
+            json!({"tool_name": "Grep", "tool_input": {"pattern": "TOKEN", "glob": "*.tfvars"}});
+        let (paths, _) = file_tool_path(Agent::Claude, &grep).unwrap();
+        assert_eq!(paths, vec!["*.tfvars".to_string()]);
+        assert!(secret_files::path_reason("*.tfvars", None).is_some());
         assert!(read("NotebookEdit", "notebook_path", "/example/a.ipynb").is_some());
         assert!(read("Grep", "path", "/example").is_some());
         assert!(read("Bash", "command", "ls").is_none());

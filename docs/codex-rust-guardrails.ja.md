@@ -69,11 +69,12 @@ commandの連結やrebase・merge・conflict解消は制限しません（[GitHu
 
 - 止めるもの：`*.tfvars`、`.env`・`*.env`・`.env.<名前>`（`example`・`development`・`local`・`test`等を除く）、鍵・証明書file、
   `secrets/`配下のうちGitで追跡されていないfile。Terraformのstate・plan、gcloud・wrangler・ghなどのCLI認証情報は、追跡の有無にかかわらず止めます。
-- 値を表示するcommand：`gcloud secrets versions access`、`terraform state pull`、`terraform show -json`、`terraform output -json/-raw`、`terraform console`。
+- 値を表示するcommand：`gcloud secrets versions access`、`terraform state pull`、`terraform show -json`、`terraform output`（`-json`・`-raw`・出力名の指定）、`terraform console`。
+  command置換（`$(...)`・backquote）の中や、秘密fileの名前を出力した後の`xargs`も検査します。
 - 止めないもの：`ls`・`stat`・`find`（`-exec`なし）・`git status`などのmetadata確認、`terraform plan`等の`-var-file`指定、
   存在しないpath（`jq '.key'`のようなfilter）、heredoc本文やURL。
-- 限界：任意のprogramやscriptからの読み取り、名前を含まない再帰検索（`grep -r`でdirectoryを指定する等）、Antigravityのfile読み取りtool、
-  Codexのshell以外の読み取りは防げません。アクセス制御の境界ではなく、事故を防ぐ柵です。秘密をローカルに常設しないことと併用してください。
+- 限界：任意のprogramやscriptからの読み取り、名前を含まない再帰検索（`grep -r`でdirectoryを指定する等）、`env -C`・`env -S`による移動や文字列実行、
+  追跡済みfileへ未commitで加えた値、Antigravityのfile読み取りtool、Codexのshell以外の読み取りは防げません。アクセス制御の境界ではなく、事故を防ぐ柵です。秘密をローカルに常設しないことと併用してください。
 
 ## 性能と品質保証
 

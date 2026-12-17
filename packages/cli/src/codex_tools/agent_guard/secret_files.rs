@@ -5,7 +5,7 @@
 //! 防げないため、アクセス制御の境界としては扱わない。
 use std::path::{Component, Path, PathBuf};
 
-use super::{Denial, basename, resolve, run_git};
+use super::{Denial, basename, command_start, resolve, run_git, segments};
 
 /// file名やpathを表示するだけで、内容を読まないprogram。
 const METADATA_PROGRAMS: &[&str] = &[
@@ -32,8 +32,11 @@ const METADATA_PROGRAMS: &[&str] = &[
 
 /// 内容を表示せずに読むTerraformのsubcommand。`-var-file`の指定はここで許す。
 const TERRAFORM_MASKED: &[&str] = &[
-    "init", "validate", "plan", "apply", "destroy", "import", "refresh", "fmt",
+    "init", "validate", "plan", "apply", "destroy", "import", "refresh",
 ];
+
+/// command置換（`$(...)`・backquote）を入れ子で調べる深さの上限。
+const MAX_SUBSTITUTION_DEPTH: usize = 4;
 
 /// 例示・開発用として扱う`.env.<名前>`。
 const ENV_DEVELOPMENT: &[&str] = &[
@@ -122,6 +125,9 @@ fn location_kind(components: &[String]) -> Option<Kind> {
         || has(&[".config", "gh", "hosts.yml"])
         || has(&[".docker", "config.json"])
         || has(&[".aws", "credentials"])
+        || has(&[".codex", "auth.json"])
+        || has(&[".terraform.d", "credentials.tfrc.json"])
+        || has(&[".kube", "config"])
     {
         return Some(Kind::Always("CLIの認証情報"));
     }
@@ -158,7 +164,7 @@ fn classify(piece: &str) -> Option<Kind> {
 
 /// Gitで追跡されているfile（またはfileを含むdirectory）か。判定できなければ追跡なしとする。
 fn tracked(piece: &str, cwd: Option<&Path>) -> bool {
-    if piece.contains(['*', '?', '[', '$', '`']) {
+    if piece.contains(['*', '?', '$', '`']) {
         return false;
     }
     let path: PathBuf = resolve(cwd, &expand_home(piece));
@@ -179,7 +185,7 @@ fn tracked(piece: &str, cwd: Option<&Path>) -> bool {
 /// globや、作業directoryが分からない相対pathは安全側に倒して存在するものとする。
 fn may_exist(piece: &str, cwd: Option<&Path>) -> bool {
     let expanded = expand_home(piece);
-    if expanded.contains(['*', '?', '[', '$', '`'])
+    if expanded.contains(['*', '?', '$', '`'])
         || (cwd.is_none() && Path::new(&expanded).is_relative())
     {
         return true;
@@ -205,7 +211,35 @@ fn pieces(token: &str) -> impl Iterator<Item = &str> {
     } else {
         token
     };
-    token.split(['<', '>', '=', ',', ':', '@'])
+    // 空白を含むものは`bash -c`のscriptや引用した文字列であり、pathとしては扱わない。
+    // その中のcommandは、shellの再帰解析とcommand置換の検査で別に調べる。
+    token
+        .split(['<', '>', '=', ',', ':', '@'])
+        .filter(|piece| !piece.contains(char::is_whitespace))
+}
+
+/// redirectが直結したtoken（`pull>/tmp/x`等）を、引数とredirect先に分ける。
+fn split_redirects(args: &[String]) -> Vec<String> {
+    args.iter()
+        .flat_map(|token| token.split(['<', '>']))
+        .filter(|part| !part.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// tokenに含まれるcommand置換の中身。二重引用符の中でも展開されるため個別に調べる。
+fn substitutions(token: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    if let Some(start) = token.find("$(") {
+        let inner = &token[start + 2..];
+        found.push(inner.rfind(')').map_or(inner, |end| &inner[..end]));
+    }
+    if let (Some(start), Some(end)) = (token.find('`'), token.rfind('`'))
+        && end > start
+    {
+        found.push(&token[start + 1..end]);
+    }
+    found
 }
 
 fn positionals(args: &[String]) -> Vec<&str> {
@@ -239,7 +273,8 @@ fn printing_reason(program: &str, args: &[String]) -> Option<Denial> {
             let printing = match subcommand {
                 Some("state") => matches!(words.get(1).copied(), Some("pull")),
                 Some("show") => flag("-json"),
-                Some("output") => flag("-json") || flag("-raw"),
+                // 出力名を指定すると、sensitiveな値も平文で表示される。
+                Some("output") => flag("-json") || flag("-raw") || words.len() > 1,
                 Some("console") => true,
                 _ => false,
             };
@@ -254,14 +289,50 @@ fn printing_reason(program: &str, args: &[String]) -> Option<Denial> {
 }
 
 /// shellの1コマンド（実行program以降のtoken）を検査する。
-pub(super) fn command_reason(args: &[String], cwd: Option<&Path>) -> Option<Denial> {
-    // `cat<file`のようにredirectが実行program名に続く場合も、program名とpathを分ける。
-    let first = args.first()?;
-    let program = basename(pieces(first).next().unwrap_or(first));
-    if let Some(reason) = printing_reason(program, args) {
+///
+/// `listed`は、同じshellコマンド列で先に秘密fileの名前を出力したかを持つ。
+/// `printf .env.production | xargs cat`のように、名前だけを後段へ渡す読み取りを止めるために使う。
+pub(super) fn command_reason(
+    args: &[String],
+    cwd: Option<&Path>,
+    listed: &mut bool,
+) -> Option<Denial> {
+    reason_at(args, cwd, listed, 0)
+}
+
+fn reason_at(
+    args: &[String],
+    cwd: Option<&Path>,
+    listed: &mut bool,
+    depth: usize,
+) -> Option<Denial> {
+    if depth < MAX_SUBSTITUTION_DEPTH {
+        for inner in args.iter().flat_map(|token| substitutions(token)) {
+            for tokens in segments(inner) {
+                let start = command_start(&tokens);
+                if start < tokens.len()
+                    && let Some(reason) = reason_at(&tokens[start..], cwd, listed, depth + 1)
+                {
+                    return Some(reason);
+                }
+            }
+        }
+    }
+    let words_args = split_redirects(args);
+    let program = basename(words_args.first()?);
+    if let Some(reason) = printing_reason(program, &words_args) {
         return Some(reason);
     }
-    let words = positionals(args);
+    let candidates = || {
+        let first = &args[0];
+        pieces(first)
+            .skip(1)
+            .chain(args.iter().skip(1).flat_map(|token| pieces(token)))
+    };
+    if program == "xargs" && *listed {
+        return Some(denial("前のcommandが出力した秘密fileの名前"));
+    }
+    let words = positionals(&words_args);
     let exempt = METADATA_PROGRAMS.contains(&program)
         || (program == "find"
             && !args
@@ -277,12 +348,12 @@ pub(super) fn command_reason(args: &[String], cwd: Option<&Path>) -> Option<Deni
                 .first()
                 .is_some_and(|subcommand| TERRAFORM_MASKED.contains(subcommand)));
     if exempt {
+        if candidates().any(|piece| classify(piece).is_some()) {
+            *listed = true;
+        }
         return None;
     }
-    pieces(first)
-        .skip(1)
-        .chain(args.iter().skip(1).flat_map(|token| pieces(token)))
-        .find_map(|piece| piece_reason(piece, cwd))
+    candidates().find_map(|piece| piece_reason(piece, cwd))
 }
 
 /// エージェントのfile操作tool（Read・Edit等）が対象とするpathを検査する。
@@ -296,12 +367,13 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
+    /// hookと同じtokenizerで、最初のコマンドのtokenを得る。
     fn args(command: &str) -> Vec<String> {
-        command.split_whitespace().map(String::from).collect()
+        segments(command).into_iter().next().unwrap()
     }
 
     fn denied(command: &str) -> bool {
-        command_reason(&args(command), None).is_some()
+        command_reason(&args(command), None, &mut false).is_some()
     }
 
     #[test]
@@ -352,6 +424,16 @@ mod tests {
             "terraform output -raw token",
             "terraform output -json",
             "terraform console",
+            "terraform output database_password",
+            "terraform state pull>/tmp/x.json",
+            "terraform output -json>outputs.json",
+            "terraform fmt -check -diff terraform.tfvars",
+            "echo \"$(cat .env.production)\"",
+            "printf %s \"$(terraform state pull)\"",
+            "echo \"`gcloud secrets versions access latest --secret=x`\"",
+            "cat ~/.codex/auth.json",
+            "cat ~/.terraform.d/credentials.tfrc.json",
+            "cat ~/.kube/config",
         ] {
             assert!(denied(command), "{command}");
         }
@@ -383,9 +465,27 @@ mod tests {
             "codex-trash put --reason x .env.production",
             "gcloud secrets list --project=p",
             "gh secret list",
+            "terraform fmt -recursive",
+            "echo \"$(date)\"",
         ] {
             assert!(!denied(command), "{command}");
         }
+    }
+
+    #[test]
+    fn names_passed_to_xargs_are_denied() {
+        let mut listed = false;
+        assert!(command_reason(&args("printf %s .env.production"), None, &mut listed).is_none());
+        assert!(command_reason(&args("xargs cat"), None, &mut listed).is_some());
+        let mut listed = false;
+        assert!(
+            command_reason(&args("find . -name *.tfvars -print0"), None, &mut listed).is_none()
+        );
+        assert!(command_reason(&args("xargs -0 cat"), None, &mut listed).is_some());
+        // 秘密fileの名前が出ていなければ、xargsは通常どおり使える。
+        let mut listed = false;
+        assert!(command_reason(&args("find . -name *.rs"), None, &mut listed).is_none());
+        assert!(command_reason(&args("xargs wc -l"), None, &mut listed).is_none());
     }
 
     #[test]
@@ -421,7 +521,7 @@ mod tests {
         git(&["init", "-q"]);
         git(&["add", "public.tfvars", "cert.pem", "src/secrets/mod.rs"]);
         let cwd = Some(root.as_path());
-        let check = |command: &str| command_reason(&args(command), cwd).is_some();
+        let check = |command: &str| command_reason(&args(command), cwd, &mut false).is_some();
         assert!(!check("cat public.tfvars"));
         assert!(!check("cat cert.pem"));
         assert!(!check("cat src/secrets/mod.rs"));
@@ -437,7 +537,9 @@ mod tests {
         assert!(!check("cat missing.tfvars"));
         // heredoc本文に書いたfile名はfileの指定ではない。
         let heredoc = vec!["cat".to_string(), "see private.tfvars\n".into()];
-        assert!(command_reason(&heredoc, cwd).is_none());
+        assert!(command_reason(&heredoc, cwd, &mut false).is_none());
+        // 実在しないfileを指すjqのfilterは止めない。
+        assert!(!check("jq .items[].key x.json"));
         fs::remove_dir_all(&root).unwrap();
     }
 }
