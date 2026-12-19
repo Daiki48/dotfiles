@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+# 通常の認証・履歴・プロバイダー設定とは分ける。
+export CODEX_HOME="${HOME:?}/.config/codex-local"
+if [ ! -s "$CODEX_HOME/config.toml" ]; then
+    echo "ローカル用の config.toml を用意してください。" >&2
+    exit 1
+fi
+
+unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL
+exec codex --strict-config -c 'model_provider="local"' "$@"

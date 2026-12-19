@@ -107,3 +107,12 @@ $ sudo pacman -S wl-clipboard
 ```lua
 vim.o.clipboard = 'unnamedplus'
 ```
+
+### ローカル推論でCodexを使う
+
+`:CodexLocal` はシェルと同じ `codex-local` を起動する。
+`.codex/bin/codex-local` を PATH に置き、`~/.config/codex-local/config.toml` に
+`model` とローカルサーバーを指す `[model_providers.local]` を設定する。
+モデル本体・接続先・モデル一覧は端末側で管理する。
+通常の `:Codex` と設定や履歴を分けるため、必要な共通規約も専用の
+`CODEX_HOME` で参照できるようにする。外部通信を遮断する機能はない。
