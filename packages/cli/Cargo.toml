@@ -17,3 +17,6 @@ yaml-rust2 = { version = "=0.13.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pi-tools = { path = "../pi-tools" }

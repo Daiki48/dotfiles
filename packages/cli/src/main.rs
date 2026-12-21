@@ -39,6 +39,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Pi の導入と隔離実行
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Pi(pi_tools::Action),
     /// Setup for Neovim (build and install from a specific tag)
     Neovim {
         /// Git tag to build (e.g. v0.12.0)
@@ -131,6 +135,8 @@ fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Commands::Pi(action) => pi_tools::run(action)?,
         Commands::Neovim { tag } => {
             println!(
                 "🚀 Neovim ({}) のセットアップを開始します ({:?}) ...",

@@ -1,0 +1,208 @@
+#![cfg(target_os = "linux")]
+mod gateway;
+mod install;
+mod sandbox;
+mod supervise;
+mod verify;
+
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use serde::Deserialize;
+use std::{
+    env, fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Subcommand, Debug)]
+pub enum Action {
+    /// 隔離した名前空間内で削除制限を適用してから Pi に置き換わる
+    #[command(hide = true)]
+    Enter {
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// 検証した公式版に切り替える
+    Install,
+    /// 直前の対応版に戻す
+    Rollback,
+    /// 信頼済みの Git リポジトリの HEAD から専用作業場を作る
+    Run {
+        /// 標準入力の依頼を RPC で実行し、別プロセスで検証する
+        #[arg(long)]
+        auto: bool,
+    },
+    /// 隔離内の Rust プロジェクトを検証する
+    Verify,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    model: String,
+    port: u16,
+    context: u32,
+    output: u32,
+    reserve: u32,
+    recent: u32,
+    thinking: String,
+    requests: u32,
+    seconds: u32,
+    #[serde(default)]
+    vault_item: Option<String>,
+}
+
+impl Profile {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.model.is_empty()
+                && self
+                    .model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._/-:".contains(&c))
+                && self.port > 0,
+            "モデル設定が不正です"
+        );
+        ensure!(
+            self.output > 0
+                && self.output <= self.reserve
+                && self.reserve < self.context
+                && self.recent > 0
+                && self.recent < self.context - self.reserve,
+            "圧縮・出力予算を確認してください"
+        );
+        ensure!(
+            matches!(self.thinking.as_str(), "off" | "low" | "medium" | "high")
+                && self.requests > 0
+                && (1..=86400).contains(&self.seconds),
+            "思考・実行予算が不正です"
+        );
+        Ok(())
+    }
+}
+
+fn unique() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+
+fn private(path: &Path, dir: bool) -> Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        (if dir {
+            m.is_dir()
+        } else {
+            m.is_file() && m.nlink() == 1
+        }) && m.mode() & 0o077 == 0
+            && m.uid() == fs::metadata("/proc/self")?.uid(),
+        "所有者と権限を確認してください"
+    );
+    Ok(())
+}
+
+fn write_new(path: &Path, content: &[u8], mode: u32) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn run(action: Action) -> Result<()> {
+    if let Action::Enter { args } = action {
+        return sandbox::enter(args);
+    }
+    if matches!(action, Action::Verify) {
+        return verify::check();
+    }
+    ensure!(
+        cfg!(target_arch = "x86_64"),
+        "この環境用の検証済み Pi はありません"
+    );
+    let home = PathBuf::from(env::var_os("HOME").context("HOME が必要です")?).canonicalize()?;
+    let root = home.join(".pi-local");
+    if !root.try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(&root)?
+    }
+    private(&root, true)?;
+    match action {
+        Action::Install => install::activate(&root, false),
+        Action::Rollback => install::activate(&root, true),
+        Action::Run { auto } => {
+            let path = root.join("profile.json");
+            private(&path, false)?;
+            let profile: Profile = serde_json::from_slice(&fs::read(path)?)
+                .map_err(|_| anyhow::anyhow!("非公開設定を確認してください"))?;
+            profile.validate()?;
+            let binary = install::current(&root)?;
+            let id = unique();
+            let session = root.join(&id);
+            fs::DirBuilder::new().mode(0o700).create(&session)?;
+            let task = session.join("work");
+            ensure!(
+                Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("PATH", "/usr/bin")
+                    .env("HOME", &home)
+                    .args(["worktree", "add", "--quiet", "--detach"])
+                    .arg(&task)
+                    .arg("HEAD")
+                    .status()?
+                    .success(),
+                "専用 worktree の作成に失敗しました"
+            );
+            eprintln!("作業を ~/.pi-local/{id}/work に保持します");
+            supervise::run(&session, &binary, profile, auto)
+        }
+        Action::Verify | Action::Enter { .. } => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn generation_omits_private_mapping() -> Result<()> {
+        let mut profile: Profile = serde_json::from_str(
+            r#"{"model":"example","port":12345,"context":8192,"reserve":2048,"recent":2048,"output":1024,"thinking":"off","requests":5,"seconds":60,"vault_item":"private-placeholder"}"#,
+        )?;
+        profile.validate()?;
+        let tmp = tempfile::tempdir()?;
+        sandbox::config(tmp.path(), &profile)?;
+        for name in ["settings.json", "models.json"] {
+            let data = fs::read_to_string(tmp.path().join(name))?;
+            assert!(!data.contains("private-placeholder") && !data.contains("12345"));
+        }
+        profile.reserve = 8192;
+        assert!(profile.validate().is_err());
+        profile.reserve = 2048;
+        profile.output = 4096;
+        assert!(profile.validate().is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_links_and_shared_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("profile.json");
+        write_new(&path, b"{}", 0o600)?;
+        private(&path, false)?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(private(&link, false).is_err());
+        fs::hard_link(&path, tmp.path().join("other"))?;
+        assert!(private(&path, false).is_err());
+        Ok(())
+    }
+}

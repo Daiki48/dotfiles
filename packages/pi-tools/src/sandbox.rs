@@ -1,0 +1,229 @@
+use super::*;
+use landlock::{
+    AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetStatus,
+};
+use serde_json::json;
+use std::os::unix::process::CommandExt;
+
+// 作業中の通常の上書きは許可するが、既存エントリの削除や移動は子孫も含め拒否する。
+fn protect(temporary: &[&Path]) -> Result<()> {
+    let rights = AccessFs::RemoveDir | AccessFs::RemoveFile | AccessFs::Refer;
+    let mut rules = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(rights)?
+        .create()?;
+    for path in temporary {
+        rules = rules.add_rule(PathBeneath::new(PathFd::new(path)?, rights))?;
+    }
+    ensure!(
+        rules.restrict_self()?.ruleset == RulesetStatus::FullyEnforced,
+        "削除制限を適用できません"
+    );
+    Ok(())
+}
+
+pub(super) fn enter(args: Vec<String>) -> Result<()> {
+    protect(&[
+        Path::new("/tmp"),
+        Path::new("/home/pi"),
+        Path::new("/agent"),
+    ])?;
+    Err(Command::new("/opt/pi").args(args).exec().into())
+}
+
+pub(super) fn base() -> Result<Command> {
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.env_clear().args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/home/pi",
+        "--setenv",
+        "HOME",
+        "/home/pi",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "PATH",
+        "/rust/bin:/usr/bin:/bin",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+    ]);
+    for lib in ["lib", "lib64", "libexec"] {
+        let path = format!("/usr/{lib}");
+        if Path::new(&path).exists() {
+            cmd.args([
+                "--ro-bind",
+                &path,
+                &path,
+                "--symlink",
+                &format!("usr/{lib}"),
+                &format!("/{lib}"),
+            ]);
+        }
+    }
+    Ok(cmd)
+}
+
+pub(super) fn project(dir: &Path) -> Result<Command> {
+    let output = Command::new("rustup")
+        .args(["which", "--toolchain", "stable", "rustc"])
+        .current_dir("/")
+        .env_remove("BW_SESSION")
+        .output()?;
+    ensure!(output.status.success(), "rustup stable が必要です");
+    let rust = Path::new(std::str::from_utf8(&output.stdout)?.trim())
+        .ancestors()
+        .nth(2)
+        .context("不明な toolchain")?;
+    let mut cmd = base()?;
+    let tools = "sh bash cat head tail rg fd find grep sort sed awk tr cut wc ls pwd sha256sum mkdir cp mv touch printf diff basename dirname gcc cc as ld ar make socat timeout";
+    for file in tools.split_whitespace() {
+        let path = format!("/usr/bin/{file}");
+        if Path::new(&path).exists() {
+            cmd.args(["--ro-bind", &path, &path]);
+        }
+    }
+    cmd.args(["--ro-bind", "/usr/include", "/usr/include", "--ro-bind"])
+        .arg(rust)
+        .arg("/rust")
+        .arg("--ro-bind")
+        .arg(env::current_exe()?)
+        .arg("/usr/bin/cli")
+        .args([
+            "--setenv",
+            "CARGO_NET_OFFLINE",
+            "true",
+            "--setenv",
+            "CARGO_TARGET_DIR",
+            "/tmp/target",
+            "--setenv",
+            "CARGO_HOME",
+            "/tmp/cargo",
+            "--bind",
+        ])
+        .arg(dir.join("work"))
+        .args([
+            "/work",
+            "--ro-bind",
+            "/dev/null",
+            "/work/.git",
+            "--chdir",
+            "/work",
+        ]);
+    Ok(cmd)
+}
+
+pub(super) fn config(dir: &Path, p: &Profile) -> Result<()> {
+    let settings = json!({"defaultProjectTrust":"never","compaction":{"reserveTokens":p.reserve,"keepRecentTokens":p.recent},"retry":{"enabled":false}});
+    let models = json!({"providers":{"local":{"baseUrl":"http://127.0.0.1:8080/v1","api":"openai-completions","apiKey":"local","models":[{
+        "id":p.model,"name":p.model,"contextWindow":p.context,"maxTokens":p.output,"reasoning":p.thinking!="off","input":["text"]
+    }]}}});
+    for (file, value) in [("settings.json", settings), ("models.json", models)] {
+        write_new(&dir.join(file), &serde_json::to_vec(&value)?, 0o600)?;
+    }
+    Ok(())
+}
+
+pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, auto: bool) -> Result<Command> {
+    ensure!(Path::new("/usr/bin/socat").is_file(), "socat が必要です");
+    let mut cmd = project(dir)?;
+    cmd.arg("--ro-bind")
+        .arg(binary.with_added_extension("json"))
+        .args(["/opt/package.json", "--ro-bind"])
+        .arg(binary)
+        .arg("/opt/pi")
+        .arg("--ro-bind")
+        .arg(dir.join("api"))
+        .arg("/api");
+    for file in ["models.json", "settings.json"] {
+        cmd.arg("--ro-bind")
+            .arg(dir.join(file))
+            .arg(format!("/agent/{file}"));
+    }
+    cmd.args(["--setenv","PI_OFFLINE","1","/bin/sh","-ec",
+        "socat TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/api >/dev/null 2>&1 & exec /usr/bin/cli pi enter -- \"$@\"",
+        "pi","--agent-dir","/agent","--offline","--no-approve","--no-extensions","--no-mcp","--no-skills",
+        "--no-prompt-templates","--no-themes","--no-session","--tools","read,bash,edit,write","--model"])
+        .arg(format!("local/{}",p.model)).args(["--thinking",&p.thinking,"--append-system-prompt",
+        "プロジェクトの規約と依頼範囲を守る。差分編集を優先し、必要な箇所だけ読む。Rust は cli pi verify で検査し、失敗時は原因を修正する。破壊操作・認証・公開は行わない。未検証や失敗は明記する。"]);
+    if auto {
+        cmd.args(["--mode", "rpc"]);
+    }
+    Ok(cmd)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Linux の user namespace、bubblewrap と stable toolchain が必要"]
+fn isolated_project() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::create_dir(dir.join("work"))?;
+    write_new(&dir.join("work/.git"), b"outside", 0o600)?;
+    write_new(&dir.join("outside"), b"synthetic", 0o600)?;
+    std::os::unix::fs::symlink(dir.join("outside"), dir.join("work/link"))?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let socket = std::os::unix::net::UnixListener::bind(dir.join("sock"))?;
+    let output=project(dir)?.args(["/bin/bash","-ec",r#"
+        test -z "${BW_SESSION:-}${SSH_AUTH_SOCK:-}"
+        test ! -e "$1" && test ! -e link
+        if cat .git || cat link || printf x >link; then exit 1; fi
+        if socat -u /dev/null "TCP4:127.0.0.1:$2" || socat -u /dev/null "UNIX-CONNECT:$3"; then exit 1; fi
+        for name in node bun npm deno bw gh; do if command -v "$name"; then exit 1; fi; done
+        printf allowed > result
+    "#,"test"]).arg(dir.join("outside")).arg(listener.local_addr()?.port().to_string()).arg(socket.local_addr()?.as_pathname().unwrap()).output()?;
+    assert!(output.status.success());
+    assert_eq!(fs::read(dir.join("outside"))?, b"synthetic");
+    assert_eq!(fs::read(dir.join("work/result"))?, b"allowed");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Landlock ABI 2 以上が必要"]
+fn preserves_unverified_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let work = root.path().join("work");
+    let scratch = root.path().join("scratch");
+    fs::create_dir(&work)?;
+    fs::create_dir(&scratch)?;
+    let original = work.join("source");
+    fs::write(&original, "initial")?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                protect(&[&scratch])?;
+                fs::write(&original, "edited")?;
+                fs::write(work.join("new"), "added")?;
+                ensure!(fs::rename(&original, work.join("hidden")).is_err());
+                let result = Command::new("/usr/bin/find")
+                    .arg(&work)
+                    .arg("-delete")
+                    .output()?;
+                ensure!(!result.status.success());
+                ensure!(
+                    fs::read_to_string(&original)? == "edited"
+                        && fs::read_to_string(work.join("new"))? == "added"
+                );
+                fs::write(scratch.join("a"), "temporary")?;
+                fs::rename(scratch.join("a"), scratch.join("b"))?;
+                Ok(())
+            })
+            .join()
+            .unwrap()
+    })
+}
