@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-	"packages/cli", "packages/nvim-config",
+	"packages/cli", "packages/nvim-config", "packages/pi-tools",
 ]
 
 [workspace.package]

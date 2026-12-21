@@ -54,6 +54,7 @@ cargo run -- [--distro <ubuntu|fedora>] <command> [command options]
 
 | Command | Description | Honors `--distro` |
 |---------|-------------|:-----------------:|
+| `pi install`, `pi rollback`, `pi run` | [Pi とローカル LLM の導入・隔離実行、Bitwarden の扱い](docs/pi.ja.md)（Linux x86_64） | no |
 | `zsh` | Install zsh (apt on Ubuntu / dnf on Fedora), symlink `.zshrc`, `.zsh/`, `.zprofile`, `.profile`, then run `chsh -s $(which zsh)` to change the default login shell. | yes |
 | `neovim --tag <tag>` | Ensure `tree-sitter-cli >= 0.26.1` is installed, build Neovim from source at the given git tag (e.g. `v0.12.2`), and install it via `sudo cmake --install build` (so the build tree stays owned by the user). Also symlinks `~/.config/nvim`. Ubuntu installs Tree-sitter via Cargo; Fedora uses dnf. If Neovim is already installed, its build is skipped. | yes |
 | `neovim-update --tag <tag>` | Ensure `tree-sitter-cli >= 0.26.1` is installed, then update an existing Neovim install to the given tag. Runs `git fetch --depth 1` for the tag, `git checkout`, `make distclean`, `make CMAKE_BUILD_TYPE=Release`, then `sudo cmake --install build`. `sudo make install` is avoided because it re-runs the dependency build as root and leaves root-owned files that make the next `make distclean` fail. The tag is verified against the remote before any work begins. | yes |
