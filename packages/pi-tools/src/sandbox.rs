@@ -1,5 +1,36 @@
 use super::*;
+use landlock::{
+    AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetStatus,
+};
 use serde_json::json;
+use std::os::unix::process::CommandExt;
+
+// 作業中の通常の上書きは許可するが、既存エントリの削除や移動は子孫も含め拒否する。
+fn protect(temporary: &[&Path]) -> Result<()> {
+    let rights = AccessFs::RemoveDir | AccessFs::RemoveFile | AccessFs::Refer;
+    let mut rules = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(rights)?
+        .create()?;
+    for path in temporary {
+        rules = rules.add_rule(PathBeneath::new(PathFd::new(path)?, rights))?;
+    }
+    ensure!(
+        rules.restrict_self()?.ruleset == RulesetStatus::FullyEnforced,
+        "削除制限を適用できません"
+    );
+    Ok(())
+}
+
+pub(super) fn enter(args: Vec<String>) -> Result<()> {
+    protect(&[
+        Path::new("/tmp"),
+        Path::new("/home/pi"),
+        Path::new("/agent"),
+    ])?;
+    Err(Command::new("/opt/pi").args(args).exec().into())
+}
 
 pub(super) fn base() -> Result<Command> {
     let mut cmd = Command::new("/usr/bin/bwrap");
@@ -124,7 +155,7 @@ pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, auto: bool) -> Result<C
             .arg(format!("/agent/{file}"));
     }
     cmd.args(["--setenv","PI_OFFLINE","1","/bin/sh","-ec",
-        "socat TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/api >/dev/null 2>&1 & exec /opt/pi \"$@\"",
+        "socat TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/api >/dev/null 2>&1 & exec /usr/bin/cli pi enter -- \"$@\"",
         "pi","--agent-dir","/agent","--offline","--no-approve","--no-extensions","--no-mcp","--no-skills",
         "--no-prompt-templates","--no-themes","--no-session","--tools","read,bash,edit,write","--model"])
         .arg(format!("local/{}",p.model)).args(["--thinking",&p.thinking,"--append-system-prompt",
@@ -159,4 +190,40 @@ fn isolated_project() -> Result<()> {
     assert_eq!(fs::read(dir.join("outside"))?, b"synthetic");
     assert_eq!(fs::read(dir.join("work/result"))?, b"allowed");
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Landlock ABI 2 以上が必要"]
+fn preserves_unverified_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let work = root.path().join("work");
+    let scratch = root.path().join("scratch");
+    fs::create_dir(&work)?;
+    fs::create_dir(&scratch)?;
+    let original = work.join("source");
+    fs::write(&original, "initial")?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                protect(&[&scratch])?;
+                fs::write(&original, "edited")?;
+                fs::write(work.join("new"), "added")?;
+                ensure!(fs::rename(&original, work.join("hidden")).is_err());
+                let result = Command::new("/usr/bin/find")
+                    .arg(&work)
+                    .arg("-delete")
+                    .output()?;
+                ensure!(!result.status.success());
+                ensure!(
+                    fs::read_to_string(&original)? == "edited"
+                        && fs::read_to_string(work.join("new"))? == "added"
+                );
+                fs::write(scratch.join("a"), "temporary")?;
+                fs::rename(scratch.join("a"), scratch.join("b"))?;
+                Ok(())
+            })
+            .join()
+            .unwrap()
+    })
 }

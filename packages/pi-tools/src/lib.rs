@@ -19,6 +19,12 @@ use std::{
 
 #[derive(Subcommand, Debug)]
 pub enum Action {
+    /// 隔離した名前空間内で削除制限を適用してから Pi に置き換わる
+    #[command(hide = true)]
+    Enter {
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// 検証した公式版に切り替える
     Install,
     /// 直前の対応版に戻す
@@ -115,6 +121,9 @@ fn write_new(path: &Path, content: &[u8], mode: u32) -> Result<()> {
 }
 
 pub fn run(action: Action) -> Result<()> {
+    if let Action::Enter { args } = action {
+        return sandbox::enter(args);
+    }
     if matches!(action, Action::Verify) {
         return verify::check();
     }
@@ -157,7 +166,7 @@ pub fn run(action: Action) -> Result<()> {
             eprintln!("作業を ~/.pi-local/{id}/work に保持します");
             supervise::run(&session, &binary, profile, auto)
         }
-        Action::Verify => unreachable!(),
+        Action::Verify | Action::Enter { .. } => unreachable!(),
     }
 }
 

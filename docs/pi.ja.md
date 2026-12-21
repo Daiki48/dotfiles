@@ -4,7 +4,7 @@ Linux x86_64 向け。Pi が対話、編集、履歴管理を行い、Rust CLI �
 
 ## 導入と更新
 
-信頼できるホストで Git、認証済みの gh、GNU tar、Bubblewrap、socat、Bash、GNU coreutils、findutils、GCC と開発用ヘッダー、rustup の stable（rustfmt、Clippy 込み）を用意する。user namespace を利用できることが必要。以下ではビルドした CLI を絶対パスで参照する。
+信頼できるホストで Git、認証済みの gh、GNU tar、Bubblewrap、socat、Bash、GNU coreutils、findutils、GCC と開発用ヘッダー、rustup の stable（rustfmt、Clippy 込み）を用意する。user namespace と [Landlock](https://docs.kernel.org/userspace-api/landlock.html) ABI 2 以上を利用できることが必要。以下ではビルドした CLI を絶対パスで参照する。
 
 ```sh
 cargo build --release --locked -p cli
@@ -80,4 +80,4 @@ Pi の標準ツールは read、bash、edit、write。プロジェクトの指�
 
 起動失敗時はまず版の検証、ファイル所有者、Bubblewrap の利用可否、rustup stable、socat、推論先の順に確認する。隔離失敗時の直接起動は行わない。動作の再検証は `cargo test -p pi-tools --locked -- --include-ignored`。実際の保管庫は不要。
 
-[Pi の安全境界](https://docs.pi.dev/latest/security)と [Bubblewrap](https://manpages.debian.org/testing/bubblewrap/bwrap.1.en.html) を参照。ホストの Git 設定・フック、OS、ツールチェーン、推論サーバーは信頼する。専用 worktree 内は変更・削除できる。隔離はディスク消費、メモリ枯渇、端末出力や生成物の安全性まで保証しない。完了後は成果を回収し、clean な専用 worktree を `git worktree remove` で片付け、不要なセッションディレクトリは `codex-trash put` で退避する。
+[Pi の安全境界](https://docs.pi.dev/latest/security)と [Bubblewrap](https://manpages.debian.org/testing/bubblewrap/bwrap.1.en.html) を参照。ホストの Git 設定・フック、OS、ツールチェーン、推論サーバーは信頼する。Pi とその子孫では専用 worktree 内の削除・移動を Landlock で拒否する。新規作成と上書きは可能であり、空の内容への上書きや変更自体は防げない。ファイル置換を伴うツールは失敗し得る。隔離はディスク消費、メモリ枯渇、端末出力や生成物の安全性まで保証しない。完了後は成果を回収し、clean な専用 worktree を `git worktree remove` で片付け、不要なセッションディレクトリは `codex-trash put` で退避する。
