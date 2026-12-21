@@ -154,8 +154,10 @@ pub(super) fn start(
         .map_err(|_| anyhow::anyhow!("推論経路の初期化に失敗しました"))?;
     let remaining = Arc::new(AtomicU32::new(p.requests));
     let counter = remaining.clone();
+    // 許可した要求だけを直列に転送する。推論中も受付側は超過分に応答できる。
+    let (tx, rx) = std::sync::mpsc::channel::<Request>();
     std::thread::spawn(move || {
-        for mut req in server.incoming_requests() {
+        for req in server.incoming_requests() {
             let accepted = counter
                 .try_update(Ordering::AcqRel, Ordering::Relaxed, |remaining| {
                     remaining.checked_sub(1)
@@ -164,8 +166,13 @@ pub(super) fn start(
             notify(accepted);
             if !accepted {
                 let _ = req.respond(Response::empty(400));
-                continue;
+            } else if tx.send(req).is_err() {
+                break;
             }
+        }
+    });
+    std::thread::spawn(move || {
+        for mut req in rx {
             match forward(&mut req, &p, key.as_deref()) {
                 Ok(response) => {
                     let header = Header::from_bytes("Content-Type", "text/event-stream").unwrap();
@@ -217,19 +224,10 @@ fn request_limit_keeps_last_response_and_rejects_extra_without_forwarding() -> R
         observed.lock().unwrap().push(accepted);
     })?;
 
-    let backend = thread::spawn(move || -> Result<()> {
-        let last = upstream
-            .recv_timeout(Duration::from_secs(5))?
-            .context("最後の許可リクエストが届きませんでした")?;
-        assert_eq!(last.url(), "/v1/chat/completions");
-        last.respond(Response::from_string("last response"))?;
-        assert!(upstream.recv_timeout(Duration::from_millis(200))?.is_none());
-        Ok(())
-    });
-
     fn post(socket: &Path) -> Result<String> {
         let body = r#"{"model":"sample","stream":true,"messages":[{"content":[]}] }"#;
         let mut stream = UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         write!(
             stream,
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -241,16 +239,24 @@ fn request_limit_keeps_last_response_and_rejects_extra_without_forwarding() -> R
         Ok(response)
     }
 
-    let last = post(&dir.path().join("api"))?;
+    let socket = dir.path().join("api");
+    let client = thread::spawn(move || post(&socket));
+    let pending = upstream
+        .recv_timeout(Duration::from_secs(5))?
+        .context("許可リクエストが届きませんでした")?;
+    assert_eq!(pending.url(), "/v1/chat/completions");
+    assert_eq!(remaining.load(Ordering::Relaxed), 0);
+
+    // 許可済みの応答を保留したまま、次の要求を拒否できること。
+    let excess = post(&dir.path().join("api"))?;
+    assert!(excess.starts_with("HTTP/1.1 400"), "{excess}");
+    pending.respond(Response::from_string("last response"))?;
+    let last = client.join().unwrap()?;
     assert!(last.starts_with("HTTP/1.1 200"), "{last}");
     assert!(last.contains("last response"), "{last}");
     assert_eq!(remaining.load(Ordering::Relaxed), 0);
-
-    let excess = post(&dir.path().join("api"))?;
-    assert!(excess.starts_with("HTTP/1.1 400"), "{excess}");
-    assert_eq!(remaining.load(Ordering::Relaxed), 0);
     assert_eq!(*notifications.lock().unwrap(), vec![true, false]);
-    backend.join().unwrap()?;
+    assert!(upstream.recv_timeout(Duration::from_millis(200))?.is_none());
     Ok(())
 }
 
