@@ -131,7 +131,11 @@ fn forward(req: &mut Request, p: &Profile, key: Option<&str>) -> Result<ureq::Re
     Ok(response)
 }
 
-pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<Arc<AtomicU32>> {
+pub(super) fn start(
+    dir: &Path,
+    p: Arc<Profile>,
+    notify: impl Fn(bool) + Send + 'static,
+) -> Result<Arc<AtomicU32>> {
     let key = p
         .vault_item
         .as_deref()
@@ -150,9 +154,25 @@ pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<Arc<AtomicU32>> {
         .map_err(|_| anyhow::anyhow!("推論経路の初期化に失敗しました"))?;
     let remaining = Arc::new(AtomicU32::new(p.requests));
     let counter = remaining.clone();
+    // 許可した要求だけを直列に転送する。推論中も受付側は超過分に応答できる。
+    let (tx, rx) = std::sync::mpsc::channel::<Request>();
     std::thread::spawn(move || {
-        for mut req in server.incoming_requests().take(p.requests as usize) {
-            counter.fetch_sub(1, Ordering::Relaxed);
+        for req in server.incoming_requests() {
+            let accepted = counter
+                .try_update(Ordering::AcqRel, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
+            notify(accepted);
+            if !accepted {
+                let _ = req.respond(Response::empty(400));
+            } else if tx.send(req).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for mut req in rx {
             match forward(&mut req, &p, key.as_deref()) {
                 Ok(response) => {
                     let header = Header::from_bytes("Content-Type", "text/event-stream").unwrap();
@@ -171,6 +191,73 @@ pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<Arc<AtomicU32>> {
         }
     });
     Ok(remaining)
+}
+
+#[cfg(test)]
+#[test]
+fn request_limit_keeps_last_response_and_rejects_extra_without_forwarding() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        sync::Mutex,
+        thread,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let upstream = Server::http("127.0.0.1:0").unwrap();
+    let port = upstream.server_addr().to_ip().unwrap().port();
+    let profile = Arc::new(Profile {
+        port,
+        model: "sample".into(),
+        context: 8192,
+        output: 512,
+        reserve: 1024,
+        recent: 2048,
+        requests: 1,
+        seconds: 5,
+        thinking: "off".into(),
+        vault_item: None,
+    });
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let observed = notifications.clone();
+    let remaining = start(dir.path(), profile, move |accepted| {
+        observed.lock().unwrap().push(accepted);
+    })?;
+
+    fn post(socket: &Path) -> Result<String> {
+        let body = r#"{"model":"sample","stream":true,"messages":[{"content":[]}] }"#;
+        let mut stream = UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    let socket = dir.path().join("api");
+    let client = thread::spawn(move || post(&socket));
+    let pending = upstream
+        .recv_timeout(Duration::from_secs(5))?
+        .context("許可リクエストが届きませんでした")?;
+    assert_eq!(pending.url(), "/v1/chat/completions");
+    assert_eq!(remaining.load(Ordering::Relaxed), 0);
+
+    // 許可済みの応答を保留したまま、次の要求を拒否できること。
+    let excess = post(&dir.path().join("api"))?;
+    assert!(excess.starts_with("HTTP/1.1 400"), "{excess}");
+    pending.respond(Response::from_string("last response"))?;
+    let last = client.join().unwrap()?;
+    assert!(last.starts_with("HTTP/1.1 200"), "{last}");
+    assert!(last.contains("last response"), "{last}");
+    assert_eq!(remaining.load(Ordering::Relaxed), 0);
+    assert_eq!(*notifications.lock().unwrap(), vec![true, false]);
+    assert!(upstream.recv_timeout(Duration::from_millis(200))?.is_none());
+    Ok(())
 }
 
 #[cfg(test)]

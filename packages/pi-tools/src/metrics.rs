@@ -1,3 +1,4 @@
+use super::changes::Changes;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
@@ -54,19 +55,24 @@ impl Metrics {
         }));
     }
 
-    pub(super) fn tool(&self, name: Option<&str>, success: bool, changed: bool) {
+    pub(super) fn tool(&self, name: Option<&str>, success: bool, changes: Changes) {
         self.write(json!({
             "kind": "tool",
             "tool": tool_name(name),
             "success": success,
-            "changed": changed,
+            "changed": changes.progress(),
+            "source":changes.source, "tests":changes.tests, "docs":changes.docs,
+            "other":changes.other, "generated":changes.generated,
         }));
     }
 
     pub(super) fn event(&self, kind: &'static str) {
         let kind = match kind {
-            "budget" | "timeout" | "recovery" | "retry" | "verified" | "unverified" | "stalled"
-            | "incomplete" | "steer" | "cargo" | "acceptance" | "unchecked" => kind,
+            "request" | "budget" | "tool_start" | "tool_timeout" | "tool_recovery"
+            | "cargo_pass" | "cargo_fail" | "acceptance_pass" | "acceptance_fail"
+            | "acceptance_timeout" | "timeout" | "recovery" | "retry" | "verified"
+            | "unverified" | "stalled" | "incomplete" | "steer" | "cargo" | "acceptance"
+            | "unchecked" => kind,
             _ => "unknown",
         };
         self.write(json!({ "kind": "event", "event": kind }));
@@ -129,8 +135,22 @@ mod tests {
             "usage": {"input": 13, "output": 4096, "cacheRead": 9, "cacheWrite": 2, "totalTokens": 4120},
             "file": "/private/project"
         }));
-        metrics.tool(Some("bash"), true, true);
-        metrics.tool(Some("private-command"), false, false);
+        metrics.tool(
+            Some("bash"),
+            true,
+            Changes {
+                source: true,
+                ..Default::default()
+            },
+        );
+        metrics.tool(
+            Some("private-command"),
+            false,
+            Changes {
+                generated: true,
+                ..Default::default()
+            },
+        );
         metrics.event("retry");
         metrics.event("private-event");
 
@@ -158,6 +178,8 @@ mod tests {
         assert_eq!(records[1]["success"], true);
         assert_eq!(records[1]["changed"], true);
         assert_eq!(records[2]["tool"], "unknown");
+        assert_eq!(records[2]["generated"], true);
+        assert_eq!(records[2]["changed"], false);
         assert_eq!(records[3]["event"], "retry");
         assert_eq!(records[4]["event"], "unknown");
         assert!(records.iter().all(|record| record["elapsed_ms"].is_u64()));
@@ -169,7 +191,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let metrics = Metrics::new(dir.path(), true)?;
         metrics.message(&json!({"stopReason":"custom", "usage":{"input":"unknown"}}));
-        metrics.tool(None, false, false);
+        metrics.tool(
+            None,
+            false,
+            Changes {
+                generated: true,
+                ..Default::default()
+            },
+        );
         let records = fs::read_to_string(dir.path().join("metrics.jsonl"))?;
         let records = records
             .lines()

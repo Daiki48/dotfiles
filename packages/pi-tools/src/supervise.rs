@@ -1,5 +1,7 @@
 use super::*;
+use changes::{Changes, Snapshot};
 use serde_json::{Value, json};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::{
     io::{self, BufRead, BufReader, Read},
     process::{Child, Stdio},
@@ -64,20 +66,13 @@ enum Scope {
 fn fingerprint(dir: &Path, scope: Scope) -> Result<Vec<u8>> {
     let filter = match scope {
         Scope::All => "",
-        Scope::Rust => "-name '*.rs'",
+        Scope::Rust => return Ok(Snapshot::read(dir)?.rust_digest()),
         Scope::NonDocs => "! -iname '*.md' ! -iname '*.rst' ! -iname '*.txt' ! -name README",
     };
-    let mut script = String::new();
-    // 実装の判定には通常の Rust ファイルのパスと内容だけを使う。
-    if !matches!(scope, Scope::Rust) {
-        script.push_str(&format!(
-            r#"find . ! -path ./.git \( -type l -o -type f {filter} \) -printf '%m %p %l\0' | sort -z | sha256sum
-"#
-        ));
-    }
-    script.push_str(&format!(
-        "find . ! -path ./.git {filter} -type f -exec sha256sum {{}} + | sort | sha256sum"
-    ));
+    let script = format!(
+        r#"find . ! -path ./.git \( -type l -o -type f {filter} \) -printf '%m %p %l\0' | sort -z | sha256sum
+find . ! -path ./.git {filter} -type f -exec sha256sum {{}} + | sort | sha256sum"#
+    );
 
     let result = sandbox::project(dir)?
         .args([
@@ -116,6 +111,7 @@ impl Drop for Stats {
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
+    ToolTimeout,
     Finished(String),
     Limit,
 }
@@ -163,6 +159,7 @@ struct Session {
     stats: Stats,
     generation: Generation,
     recovered: bool,
+    tool_recovered: bool,
 }
 
 #[derive(Default)]
@@ -188,6 +185,45 @@ impl Turn {
     }
 }
 
+// RPC が一行も届かない間も操作の期限を判定する。読み先を閉じれば送信側も終了する。
+fn rpc_lines(reader: impl BufRead + Send + 'static) -> Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        for line in reader.lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+impl Options {
+    fn build_limit(&self) -> u32 {
+        self.build_timeout.unwrap_or(600)
+    }
+
+    fn tool_limit(&self, event: &Value) -> Duration {
+        let cmd = event["args"]["command"].as_str().unwrap_or_default();
+        let mut words = cmd.split_whitespace();
+        let build = event["toolName"] == "bash"
+            && (cmd.trim() == "cli pi verify"
+                || (words.next() == Some("cargo")
+                    && matches!(
+                        words.next(),
+                        Some("build" | "check" | "test" | "clippy" | "bench" | "doc")
+                    )));
+        Duration::from_secs(
+            if build {
+                self.build_limit()
+            } else {
+                self.tool_timeout.unwrap_or(120)
+            }
+            .into(),
+        )
+    }
+}
+
 struct Auto<'a> {
     dir: &'a Path,
     binary: &'a Path,
@@ -208,15 +244,15 @@ impl Auto<'_> {
         );
         let child = &mut proc.0;
         let reader = BufReader::new(child.stdout.take().unwrap());
-        let mut before = fingerprint(self.dir, Scope::All)?;
+        let mut before = Snapshot::read(self.dir)?;
         send(child, json!({"type":"prompt","message":prompt}))?;
         let redirect = json!({"type":"steer","message":"変更が進んでいません。長い出力や同じ操作を避け、依頼の最小の部分を短い差分で保存してください。"});
         self.events(
-            reader,
+            rpc_lines(reader),
             session,
             || {
-                let after = fingerprint(self.dir, Scope::All)?;
-                let changed = before != after;
+                let after = Snapshot::read(self.dir)?;
+                let changed = before.changes(&after);
                 before = after;
                 Ok(changed)
             },
@@ -226,17 +262,36 @@ impl Auto<'_> {
 
     fn events(
         &self,
-        reader: impl BufRead,
+        reader: Receiver<io::Result<String>>,
         session: &mut Session,
-        mut changed: impl FnMut() -> Result<bool>,
+        mut changed: impl FnMut() -> Result<Changes>,
         mut steer: impl FnMut() -> Result<()>,
     ) -> Result<Outcome> {
         let stats = &mut session.stats;
         let mut progress = Progress::default();
-        let mut calls = std::collections::HashMap::new();
+        let mut calls = std::collections::HashMap::<String, (Value, Instant)>::new();
         let mut turn = Turn::default();
         let readonly = self.options.task == Some(Task::ReadOnly);
-        for line in reader.lines() {
+        loop {
+            let line = if let Some(deadline) = calls.values().map(|(_, d)| *d).min() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match if left.is_zero() {
+                    Err(RecvTimeoutError::Timeout)
+                } else {
+                    reader.recv_timeout(left)
+                } {
+                    Ok(line) => line,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.metrics.event("tool_timeout");
+                        return Ok(Outcome::ToolTimeout);
+                    }
+                }
+            } else if let Ok(line) = reader.recv() {
+                line
+            } else {
+                break;
+            };
             let event: Value =
                 serde_json::from_str(&line?).map_err(|_| anyhow::anyhow!("不正な RPC 応答"))?;
             match event["type"].as_str().unwrap_or_default() {
@@ -246,16 +301,26 @@ impl Auto<'_> {
                         .as_str()
                         .context("操作 ID がありません")?;
                     ensure!(
-                        calls.insert(id.to_owned(), event["args"].clone()).is_none(),
+                        calls
+                            .insert(
+                                id.to_owned(),
+                                (
+                                    event["args"].clone(),
+                                    Instant::now() + self.options.tool_limit(&event)
+                                )
+                            )
+                            .is_none(),
                         "操作 ID が重複しています"
                     );
+                    self.metrics.event("tool_start");
                 }
                 "tool_execution_end" => {
                     stats.tools += 1;
-                    let edited = changed()?;
+                    let changes = changed()?;
+                    let edited = changes.progress();
                     turn.changed |= edited;
                     turn.tools = true;
-                    let args = calls
+                    let (args, _) = calls
                         .remove(
                             event["toolCallId"]
                                 .as_str()
@@ -264,7 +329,7 @@ impl Auto<'_> {
                         .context("未登録の操作です")?;
                     let success = event["isError"] == false;
                     self.metrics
-                        .tool(event["toolName"].as_str(), success, edited);
+                        .tool(event["toolName"].as_str(), success, changes);
                     if event["toolName"] == "bash"
                         && success
                         && args["command"] == "cli pi verify"
@@ -356,6 +421,17 @@ impl Auto<'_> {
         loop {
             match self.rpc(&prompt, session)? {
                 Outcome::Finished(summary) => return Ok(summary),
+                Outcome::ToolTimeout => {
+                    // rpc から戻った時点で Running が旧名前空間を終了している。
+                    ensure!(
+                        !session.tool_recovered,
+                        "操作の時間上限に再度達したため未完了"
+                    );
+                    self.require_budget()?;
+                    session.tool_recovered = true;
+                    self.metrics.event("tool_recovery");
+                    prompt.push_str("\n操作が時間切れで停止しました。部分的な変更を確認し、同じ操作を繰り返さず、入力待ちのない短い検査に切り替えてください。");
+                }
                 Outcome::Limit => {
                     ensure!(!session.recovered, "出力上限からの復帰後も未完了");
                     self.require_budget()?;
@@ -406,7 +482,12 @@ fn checkpoint(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn independent(dir: &Path, acceptance: Option<&Path>) -> Result<(bool, String)> {
+fn independent(
+    dir: &Path,
+    acceptance: Option<&Path>,
+    limit: u32,
+    metrics: &metrics::Metrics,
+) -> Result<(bool, String)> {
     let mut cmd = sandbox::project(dir)?;
     if let Some(script) = acceptance {
         cmd.arg("--ro-bind").arg(script).arg("/accept.sh");
@@ -424,21 +505,29 @@ cd /tmp/check
 exec "$@" 2>&1"#,
         "check",
     ]);
+    cmd.args(["timeout", "--kill-after=3s", &format!("{limit}s")]);
     if acceptance.is_some() {
         // この検査の標準出力・エラー・スクリプトは Pi に戻さない。
-        let ok = cmd
+        let status = cmd
             .args(["/bin/bash", "-euo", "pipefail", "/accept.sh"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?
-            .success();
+            .status()?;
+        if status.code() == Some(124) {
+            metrics.event("acceptance_timeout");
+            return Ok((
+                false,
+                "動作検査が時間切れです。入力待ちや無限ループを確認してください。".into(),
+            ));
+        }
         return Ok((
-            ok,
+            status.success(),
             "追加の動作検査に失敗しました。依頼された振る舞いを確認してください。".into(),
         ));
     }
-    cmd.args(["cli", "pi", "verify-required"]);
+    cmd.args(["cli", "pi", "verify-required"])
+        .stdin(Stdio::null());
     let mut child = Running(cmd.stdout(Stdio::piped()).spawn()?);
     let mut out = child.0.stdout.take().unwrap();
     let mut bytes = Vec::new();
@@ -484,14 +573,32 @@ impl Auto<'_> {
             }
             let (mut ok, mut diagnosis) = if changed {
                 self.metrics.event("cargo");
-                independent(self.dir, None)?
+                let result = independent(self.dir, None, self.options.build_limit(), self.metrics)?;
+                self.metrics
+                    .event(if result.0 { "cargo_pass" } else { "cargo_fail" });
+                eprintln!(
+                    "独立 Cargo 検査 {}",
+                    if result.0 { "合格" } else { "不合格" }
+                );
+                result
             } else {
                 (false,"Rust ソースに差分がありません。実装依頼の場合のみ最小の動作を実装し、テストで確認してください。依頼範囲外の編集は禁止です。".into())
             };
             let mut label = "独立 Cargo 検査成功（追加の動作検査なし）";
             if ok && let Some(path) = &self.options.acceptance {
                 self.metrics.event("acceptance");
-                (ok, diagnosis) = independent(self.dir, Some(path))?;
+                (ok, diagnosis) = independent(
+                    self.dir,
+                    Some(path),
+                    self.options.build_limit(),
+                    self.metrics,
+                )?;
+                self.metrics.event(if ok {
+                    "acceptance_pass"
+                } else {
+                    "acceptance_fail"
+                });
+                eprintln!("指定の動作検査 {}", if ok { "合格" } else { "不合格" });
                 label = "独立 Cargo 検査・指定の動作検査成功";
             }
             if ok {
@@ -523,7 +630,10 @@ pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Re
         );
     }
     let metrics = Arc::new(metrics::Metrics::new(dir, options.metrics)?);
-    let remaining = gateway::start(dir, p.clone())?;
+    let meter = metrics.clone();
+    let remaining = gateway::start(dir, p.clone(), move |accepted| {
+        meter.event(if accepted { "request" } else { "budget" });
+    })?;
     let start = Instant::now();
     let limit = p.seconds;
     let timer = metrics.clone();
@@ -600,6 +710,9 @@ mod tests {
         let other = fingerprint(dir, Scope::NonDocs)?;
         write_new(&work.join("README.md"), b"example", 0o600)?;
         assert_eq!(other, fingerprint(dir, Scope::NonDocs)?);
+        fs::create_dir(work.join("target"))?;
+        fs::write(work.join("target/output.rs"), "generated")?;
+        assert_eq!(rust, fingerprint(dir, Scope::Rust)?);
         symlink("main.rs", work.join("link.rs"))?;
         assert_ne!(other, fingerprint(dir, Scope::NonDocs)?);
         fs::set_permissions(&source, fs::Permissions::from_mode(0o700))?;
@@ -619,6 +732,8 @@ mod tests {
             task: Some(task),
             metrics: false,
             acceptance: None,
+            tool_timeout: None,
+            build_timeout: None,
         };
         let metrics = metrics::Metrics::new(tmp.path(), false)?;
         let runner = Auto {
@@ -636,9 +751,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let outcome = runner.events(
-            lines.as_bytes(),
+            rpc_lines(io::Cursor::new(lines)),
             &mut Session::default(),
-            || Ok(edit),
+            || {
+                Ok(Changes {
+                    source: edit,
+                    ..Default::default()
+                })
+            },
             || {
                 prompts += 1;
                 Ok(())
@@ -646,6 +766,52 @@ mod tests {
         )?;
         Ok((outcome, prompts))
     }
+    #[test]
+    fn tool_deadline_expires_without_another_event() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p: Profile = serde_json::from_value(
+            json!({"model":"fixture","port":12345,"context":16384,"output":4096,"reserve":4096,"recent":4096,"thinking":"low","requests":4,"seconds":10}),
+        )?;
+        let options = Options {
+            auto: true,
+            task: None,
+            metrics: true,
+            acceptance: None,
+            tool_timeout: Some(1),
+            build_timeout: Some(5),
+        };
+        let metrics = metrics::Metrics::new(tmp.path(), true)?;
+        let auto = Auto {
+            dir: tmp.path(),
+            binary: Path::new("fixture"),
+            profile: &p,
+            options: &options,
+            remaining: &AtomicU32::new(4),
+            metrics: &metrics,
+        };
+        let start = |cmd: &str| json!({"type":"tool_execution_start","toolName":"bash","toolCallId":cmd,"args":{"command":cmd}});
+        assert_eq!(
+            options.tool_limit(&start("cargo test")),
+            Duration::from_secs(5)
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(start("cat").to_string()))?;
+        tx.send(Ok(start("cargo build").to_string()))?;
+        tx.send(Ok(
+            json!({"type":"tool_execution_update","toolCallId":"cat"}).to_string(),
+        ))?;
+        let result = auto.events(
+            rx,
+            &mut Session::default(),
+            || unreachable!(),
+            || unreachable!(),
+        )?;
+        assert_eq!(result, Outcome::ToolTimeout);
+        let log = fs::read_to_string(tmp.path().join("metrics.jsonl"))?;
+        assert!(log.contains("tool_timeout") && !log.contains("cargo build"));
+        Ok(())
+    }
+
     fn message(reason: &str) -> Value {
         json!({"type":"message_end","message":{"role":"assistant","stopReason":reason,"usage":{"output":4096},"content":[{"type":"text","text":"sample"}]}})
     }

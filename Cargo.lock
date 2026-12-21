@@ -610,6 +610,7 @@ dependencies = [
  "anyhow",
  "clap",
  "landlock",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
