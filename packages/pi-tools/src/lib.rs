@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
+mod changes;
 mod gateway;
 mod install;
 mod metrics;
+mod pty;
 mod sandbox;
 mod supervise;
 mod verify;
@@ -37,6 +39,12 @@ pub struct Options {
     /// 本文を含まない計測データを作業場の外に保存する
     #[arg(long, requires = "auto")]
     metrics: bool,
+    /// ツールの実行上限（秒、既定 120）
+    #[arg(long, requires = "auto", value_parser = clap::value_parser!(u32).range(1..))]
+    tool_timeout: Option<u32>,
+    /// Cargo のビルドや独立動作検査の上限（秒、既定 600）
+    #[arg(long, requires = "auto", value_parser = clap::value_parser!(u32).range(1..))]
+    build_timeout: Option<u32>,
     /// 独立環境で追加実行する動作検査用 Bash スクリプト
     #[arg(long, requires = "auto")]
     acceptance: Option<PathBuf>,
@@ -56,6 +64,8 @@ pub enum Action {
     Rollback,
     /// 信頼済みの Git リポジトリの HEAD から専用作業場を作る
     Run(Options),
+    /// 疑似端末で実行ファイルを検査する（隔離は呼び出し側で行う）
+    Pty(pty::Options),
     #[command(hide = true)]
     VerifyRequired,
     /// 隔離内の Rust プロジェクトを検証する
@@ -144,6 +154,9 @@ fn write_new(path: &Path, content: &[u8], mode: u32) -> Result<()> {
 }
 
 pub fn run(action: Action) -> Result<()> {
+    if let Action::Pty(options) = action {
+        return pty::run(options);
+    }
     if let Action::Enter { args } = action {
         return sandbox::enter(args);
     }
@@ -203,7 +216,9 @@ pub fn run(action: Action) -> Result<()> {
             eprintln!("作業を ~/.pi-local/{id}/work に保持します");
             supervise::run(&session, &binary, profile, options)
         }
-        Action::Verify | Action::VerifyRequired | Action::Enter { .. } => unreachable!(),
+        Action::Pty(_) | Action::Verify | Action::VerifyRequired | Action::Enter { .. } => {
+            unreachable!()
+        }
     }
 }
 

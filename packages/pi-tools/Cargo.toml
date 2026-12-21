@@ -11,6 +11,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tiny_http = "0.12"
 landlock = "0.4.8"
+libc.workspace = true
 ureq = { version = "2.12.1", default-features = false }
 
 [dev-dependencies]
