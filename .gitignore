@@ -55,3 +55,10 @@
 .config/nvim/lua/nvim_config.dylib
 # Claude Codeの同期skill（旧方式のディレクトリリンク経由で書き込まれうる）
 .claude/skills/synced/
+
+# Pi のローカル設定、認証情報、作業データ、モデルを公開対象から除外する
+.pi-local
+.pi
+/profile.json
+/models.json
+*.gguf
