@@ -67,10 +67,17 @@ fn fingerprint(dir: &Path, scope: Scope) -> Result<Vec<u8>> {
         Scope::Rust => "-name '*.rs'",
         Scope::NonDocs => "! -iname '*.md' ! -iname '*.rst' ! -iname '*.txt' ! -name README",
     };
-    let script = format!(
-        r#"find . ! -path ./.git \( -type l -o -type f {filter} \) -printf '%m %p %l\0' | sort -z | sha256sum
-find . ! -path ./.git {filter} -type f -exec sha256sum {{}} + | sort | sha256sum"#
-    );
+    let mut script = String::new();
+    // 実装の判定には通常の Rust ファイルのパスと内容だけを使う。
+    if !matches!(scope, Scope::Rust) {
+        script.push_str(&format!(
+            r#"find . ! -path ./.git \( -type l -o -type f {filter} \) -printf '%m %p %l\0' | sort -z | sha256sum
+"#
+        ));
+    }
+    script.push_str(&format!(
+        "find . ! -path ./.git {filter} -type f -exec sha256sum {{}} + | sort | sha256sum"
+    ));
 
     let result = sandbox::project(dir)?
         .args([
@@ -578,6 +585,29 @@ fn detects_stalls() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Bubblewrap と rustup stable が必要"]
+    fn distinguishes_source_edits_from_links_and_metadata() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let work = dir.join("work");
+        fs::create_dir(&work)?;
+        let source = work.join("main.rs");
+        write_new(&source, b"fn main() {}", 0o600)?;
+        let rust = fingerprint(dir, Scope::Rust)?;
+        let other = fingerprint(dir, Scope::NonDocs)?;
+        write_new(&work.join("README.md"), b"example", 0o600)?;
+        assert_eq!(other, fingerprint(dir, Scope::NonDocs)?);
+        symlink("main.rs", work.join("link.rs"))?;
+        assert_ne!(other, fingerprint(dir, Scope::NonDocs)?);
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(rust, fingerprint(dir, Scope::Rust)?);
+        fs::write(source, b"fn main() { run(); }")?;
+        assert_ne!(rust, fingerprint(dir, Scope::Rust)?);
+        Ok(())
+    }
 
     fn simulate(events: &[Value], task: Task, edit: bool) -> Result<(Outcome, u32)> {
         let tmp = tempfile::tempdir()?;
