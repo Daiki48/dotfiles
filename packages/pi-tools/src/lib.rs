@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 mod gateway;
 mod install;
+mod metrics;
 mod sandbox;
 mod supervise;
 mod verify;
@@ -17,6 +18,30 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Task {
+    #[default]
+    Implementation,
+    Docs,
+    ReadOnly,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Options {
+    /// 標準入力の依頼を RPC で実行する
+    #[arg(long)]
+    auto: bool,
+    /// 自動実行の検証対象（既定は implementation）
+    #[arg(long, requires = "auto")]
+    task: Option<Task>,
+    /// 本文を含まない計測データを作業場の外に保存する
+    #[arg(long, requires = "auto")]
+    metrics: bool,
+    /// 独立環境で追加実行する動作検査用 Bash スクリプト
+    #[arg(long, requires = "auto")]
+    acceptance: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Action {
     /// 隔離した名前空間内で削除制限を適用してから Pi に置き換わる
@@ -30,11 +55,9 @@ pub enum Action {
     /// 直前の対応版に戻す
     Rollback,
     /// 信頼済みの Git リポジトリの HEAD から専用作業場を作る
-    Run {
-        /// 標準入力の依頼を RPC で実行し、別プロセスで検証する
-        #[arg(long)]
-        auto: bool,
-    },
+    Run(Options),
+    #[command(hide = true)]
+    VerifyRequired,
     /// 隔離内の Rust プロジェクトを検証する
     Verify,
 }
@@ -124,6 +147,9 @@ pub fn run(action: Action) -> Result<()> {
     if let Action::Enter { args } = action {
         return sandbox::enter(args);
     }
+    if matches!(action, Action::VerifyRequired) {
+        return verify::check_required();
+    }
     if matches!(action, Action::Verify) {
         return verify::check();
     }
@@ -140,7 +166,18 @@ pub fn run(action: Action) -> Result<()> {
     match action {
         Action::Install => install::activate(&root, false),
         Action::Rollback => install::activate(&root, true),
-        Action::Run { auto } => {
+        Action::Run(mut options) => {
+            if let Some(path) = &mut options.acceptance {
+                ensure!(
+                    options.task.unwrap_or_default() == Task::Implementation,
+                    "動作検査は実装時のみ指定できます"
+                );
+                *path = path.canonicalize()?;
+                ensure!(
+                    path.is_file() && path.extension().is_some_and(|s| s == "sh"),
+                    "動作検査には .sh ファイルを指定してください"
+                );
+            }
             let path = root.join("profile.json");
             private(&path, false)?;
             let profile: Profile = serde_json::from_slice(&fs::read(path)?)
@@ -164,9 +201,9 @@ pub fn run(action: Action) -> Result<()> {
                 "専用 worktree の作成に失敗しました"
             );
             eprintln!("作業を ~/.pi-local/{id}/work に保持します");
-            supervise::run(&session, &binary, profile, auto)
+            supervise::run(&session, &binary, profile, options)
         }
-        Action::Verify | Action::Enter { .. } => unreachable!(),
+        Action::Verify | Action::VerifyRequired | Action::Enter { .. } => unreachable!(),
     }
 }
 

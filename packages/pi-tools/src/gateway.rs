@@ -1,6 +1,14 @@
 use super::*;
 use serde_json::Value;
-use std::{io::Read, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    io::Read,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 // 保管庫を使うのはホスト側だけ。子の標準出力やエラーを診断に含めない。
@@ -123,7 +131,7 @@ fn forward(req: &mut Request, p: &Profile, key: Option<&str>) -> Result<ureq::Re
     Ok(response)
 }
 
-pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<()> {
+pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<Arc<AtomicU32>> {
     let key = p
         .vault_item
         .as_deref()
@@ -140,8 +148,11 @@ pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<()> {
         .transpose()?;
     let server = Server::http_unix(&dir.join("api"))
         .map_err(|_| anyhow::anyhow!("推論経路の初期化に失敗しました"))?;
+    let remaining = Arc::new(AtomicU32::new(p.requests));
+    let counter = remaining.clone();
     std::thread::spawn(move || {
         for mut req in server.incoming_requests().take(p.requests as usize) {
+            counter.fetch_sub(1, Ordering::Relaxed);
             match forward(&mut req, &p, key.as_deref()) {
                 Ok(response) => {
                     let header = Header::from_bytes("Content-Type", "text/event-stream").unwrap();
@@ -159,7 +170,7 @@ pub(super) fn start(dir: &Path, p: Arc<Profile>) -> Result<()> {
             }
         }
     });
-    Ok(())
+    Ok(remaining)
 }
 
 #[cfg(test)]

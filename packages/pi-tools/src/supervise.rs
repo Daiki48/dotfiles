@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read},
     process::{Child, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -51,7 +54,24 @@ fn send(child: &mut Child, value: Value) -> Result<()> {
     Ok(())
 }
 
-fn fingerprint(dir: &Path) -> Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+enum Scope {
+    All,
+    Rust,
+    NonDocs,
+}
+
+fn fingerprint(dir: &Path, scope: Scope) -> Result<Vec<u8>> {
+    let filter = match scope {
+        Scope::All => "",
+        Scope::Rust => "-name '*.rs'",
+        Scope::NonDocs => "! -iname '*.md' ! -iname '*.rst' ! -iname '*.txt' ! -name README",
+    };
+    let script = format!(
+        r#"find . ! -path ./.git \( -type l -o -type f {filter} \) -printf '%m %p %l\0' | sort -z | sha256sum
+find . ! -path ./.git {filter} -type f -exec sha256sum {{}} + | sort | sha256sum"#
+    );
+
     let result = sandbox::project(dir)?
         .args([
             "--remount-ro",
@@ -60,7 +80,7 @@ fn fingerprint(dir: &Path) -> Result<Vec<u8>> {
             "-euo",
             "pipefail",
             "-c",
-            "find . ! -path ./.git -type f -exec sha256sum {} + | sort | sha256sum",
+            &script,
         ])
         .output()?;
     ensure!(
@@ -87,90 +107,265 @@ impl Drop for Stats {
     }
 }
 
-fn rpc(dir: &Path, mut cmd: Command, prompt: &str, stats: &mut Stats) -> Result<String> {
-    let mut proc = Running(
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let child = &mut proc.0;
-    let reader = BufReader::new(child.stdout.take().unwrap());
-    let mut progress = Progress::default();
-    let mut calls = std::collections::HashMap::new();
-    let mut before = fingerprint(dir)?;
-    let mut done = false;
-    let mut summary = String::new();
-    send(child, json!({"type":"prompt","message":prompt}))?;
-    for line in reader.lines() {
-        let event: Value =
-            serde_json::from_str(&line?).map_err(|_| anyhow::anyhow!("不正な RPC 応答"))?;
-        match event["type"].as_str().unwrap_or_default() {
-            "response" if event["success"] == false => anyhow::bail!("Pi が要求を拒否しました"),
-            "tool_execution_start" => {
-                calls.insert(event["toolCallId"].to_string(), event["args"].clone());
-            }
-            "tool_execution_end" => {
-                stats.tools += 1;
-                let after = fingerprint(dir)?;
-                let args = calls.remove(&event["toolCallId"].to_string());
-                if event["toolName"] == "bash"
-                    && event["isError"] == false
-                    && args
-                        .as_ref()
-                        .is_some_and(|a| a["command"] == "cli pi verify")
-                {
-                    // モデル側の自己申告は候補としてのみ保存し、完了判定は別途実施する。
-                    checkpoint(dir)?;
-                }
-                if progress.observe(
-                    json!([event["toolName"], args, event["result"]["content"]]),
-                    after != before,
-                )? {
-                    send(
-                        child,
-                        json!({"type":"steer","message":"変更が進んでいません。同じ操作を避け、原因を絞って小さな差分を作り検査してください。"}),
-                    )?;
-                }
-                before = after;
-            }
-            "message_end" if event["message"]["role"] == "assistant" => {
-                let msg = &event["message"];
-                stats.replies += 1;
-                stats.input = stats
-                    .input
-                    .saturating_add(msg["usage"]["input"].as_u64().unwrap_or_default());
-                stats.output = stats
-                    .output
-                    .saturating_add(msg["usage"]["output"].as_u64().unwrap_or_default());
-                stats.cache = stats
-                    .cache
-                    .saturating_add(msg["usage"]["cacheRead"].as_u64().unwrap_or_default());
-                done = msg["stopReason"] == "stop";
-                ensure!(
-                    msg["stopReason"] != "error" && msg["stopReason"] != "aborted",
-                    "推論未完了"
-                );
-                if done {
-                    summary = msg["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| c["text"].as_str())
-                        .collect::<String>();
-                }
-            }
-            "agent_settled" => {
-                ensure!(
-                    done && event["aborted"] == false && calls.is_empty(),
-                    "Pi は未完了です"
-                );
-                return Ok(summary);
-            }
-            _ => {}
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Finished(String),
+    Limit,
+}
+
+#[derive(Default)]
+struct Generation {
+    tokens: u64,
+    consecutive_limits: u8,
+    warned: bool,
+}
+
+impl Generation {
+    // ツールがすべて終了した時点で、その応答が実際に変更を残したか判定する。
+    fn turn(
+        &mut self,
+        output: Option<u64>,
+        limited: bool,
+        changed: bool,
+        budget: u32,
+    ) -> Result<bool> {
+        if changed {
+            *self = Self::default();
+            return Ok(false);
+        }
+        self.tokens = self.tokens.saturating_add(output.unwrap_or_default());
+        self.consecutive_limits = if limited {
+            self.consecutive_limits.saturating_add(1)
+        } else {
+            0
+        };
+        ensure!(
+            self.tokens < 2 * u64::from(budget) && self.consecutive_limits < 2,
+            "保存のないまま生成が続いたため未完了"
+        );
+        if !self.warned && (limited || self.tokens >= budget.into()) {
+            self.warned = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    stats: Stats,
+    generation: Generation,
+    recovered: bool,
+}
+
+#[derive(Default)]
+struct Turn {
+    reason: String,
+    output: Option<u64>,
+    changed: bool,
+    tools: bool,
+    summary: String,
+}
+
+impl Turn {
+    fn finish(self, aborted: &Value, pending: bool) -> Result<Outcome> {
+        ensure!(
+            aborted == false && !pending,
+            "Pi が中断されたか、未処理の操作が残っています"
+        );
+        match self.reason.as_str() {
+            "stop" => Ok(Outcome::Finished(self.summary)),
+            "length" => Ok(Outcome::Limit),
+            _ => anyhow::bail!("Pi は未完了です"),
         }
     }
-    anyhow::bail!("RPC が中断されました")
+}
+
+struct Auto<'a> {
+    dir: &'a Path,
+    binary: &'a Path,
+    profile: &'a Profile,
+    options: &'a Options,
+    remaining: &'a AtomicU32,
+    metrics: &'a metrics::Metrics,
+}
+
+impl Auto<'_> {
+    fn rpc(&self, prompt: &str, session: &mut Session) -> Result<Outcome> {
+        let mut cmd = sandbox::pi(self.dir, self.binary, self.profile, self.options)?;
+        let mut proc = Running(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let child = &mut proc.0;
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        let mut before = fingerprint(self.dir, Scope::All)?;
+        send(child, json!({"type":"prompt","message":prompt}))?;
+        let redirect = json!({"type":"steer","message":"変更が進んでいません。長い出力や同じ操作を避け、依頼の最小の部分を短い差分で保存してください。"});
+        self.events(
+            reader,
+            session,
+            || {
+                let after = fingerprint(self.dir, Scope::All)?;
+                let changed = before != after;
+                before = after;
+                Ok(changed)
+            },
+            || send(child, redirect.clone()),
+        )
+    }
+
+    fn events(
+        &self,
+        reader: impl BufRead,
+        session: &mut Session,
+        mut changed: impl FnMut() -> Result<bool>,
+        mut steer: impl FnMut() -> Result<()>,
+    ) -> Result<Outcome> {
+        let stats = &mut session.stats;
+        let mut progress = Progress::default();
+        let mut calls = std::collections::HashMap::new();
+        let mut turn = Turn::default();
+        let readonly = self.options.task == Some(Task::ReadOnly);
+        for line in reader.lines() {
+            let event: Value =
+                serde_json::from_str(&line?).map_err(|_| anyhow::anyhow!("不正な RPC 応答"))?;
+            match event["type"].as_str().unwrap_or_default() {
+                "response" if event["success"] == false => anyhow::bail!("Pi が要求を拒否しました"),
+                "tool_execution_start" => {
+                    let id = event["toolCallId"]
+                        .as_str()
+                        .context("操作 ID がありません")?;
+                    ensure!(
+                        calls.insert(id.to_owned(), event["args"].clone()).is_none(),
+                        "操作 ID が重複しています"
+                    );
+                }
+                "tool_execution_end" => {
+                    stats.tools += 1;
+                    let edited = changed()?;
+                    turn.changed |= edited;
+                    turn.tools = true;
+                    let args = calls
+                        .remove(
+                            event["toolCallId"]
+                                .as_str()
+                                .context("操作 ID がありません")?,
+                        )
+                        .context("未登録の操作です")?;
+                    let success = event["isError"] == false;
+                    self.metrics
+                        .tool(event["toolName"].as_str(), success, edited);
+                    if event["toolName"] == "bash"
+                        && success
+                        && args["command"] == "cli pi verify"
+                        && !readonly
+                    {
+                        checkpoint(self.dir)?;
+                    }
+                    if !readonly {
+                        match progress.observe(
+                            json!([event["toolName"], args, event["result"]["content"]]),
+                            edited,
+                        ) {
+                            Ok(true) => {
+                                self.metrics.event("steer");
+                                steer()?;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                self.metrics.event("stalled");
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                "message_end" if event["message"]["role"] == "assistant" => {
+                    let msg = &event["message"];
+                    self.metrics.message(msg);
+                    stats.replies += 1;
+                    turn = Turn {
+                        reason: msg["stopReason"].as_str().unwrap_or_default().to_owned(),
+                        output: msg["usage"]["output"].as_u64(),
+                        ..Default::default()
+                    };
+                    stats.input = stats
+                        .input
+                        .saturating_add(msg["usage"]["input"].as_u64().unwrap_or_default());
+                    stats.output = stats.output.saturating_add(turn.output.unwrap_or_default());
+                    stats.cache = stats
+                        .cache
+                        .saturating_add(msg["usage"]["cacheRead"].as_u64().unwrap_or_default());
+                    ensure!(
+                        !matches!(turn.reason.as_str(), "error" | "aborted"),
+                        "推論未完了"
+                    );
+                    if turn.reason == "stop" {
+                        turn.summary = msg["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| c["text"].as_str())
+                            .collect();
+                    }
+                }
+                "turn_end" if !readonly && turn.reason != "stop" => {
+                    match session.generation.turn(
+                        turn.output,
+                        turn.reason == "length",
+                        turn.changed,
+                        self.profile.output,
+                    ) {
+                        Ok(true) if turn.tools => {
+                            self.metrics.event("steer");
+                            steer()?;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.metrics.event("stalled");
+                            return Err(error);
+                        }
+                    }
+                }
+                "agent_settled" => return turn.finish(&event["aborted"], !calls.is_empty()),
+                _ => {}
+            }
+        }
+        anyhow::bail!("RPC が中断されました")
+    }
+
+    fn require_budget(&self) -> Result<()> {
+        if self.remaining.load(Ordering::Relaxed) == 0 {
+            self.metrics.event("budget");
+            anyhow::bail!("推論の受付上限に達したため未完了");
+        }
+        Ok(())
+    }
+
+    fn prompt(&self, request: &str, session: &mut Session) -> Result<String> {
+        let mut prompt = request.to_owned();
+        loop {
+            match self.rpc(&prompt, session)? {
+                Outcome::Finished(summary) => return Ok(summary),
+                Outcome::Limit => {
+                    ensure!(!session.recovered, "出力上限からの復帰後も未完了");
+                    self.require_budget()?;
+                    session.recovered = true;
+                    self.metrics.event("recovery");
+                    // 保存した差分だけを共有し、途切れた引数や本文は次の会話へ渡さない。
+                    prompt.push_str("\n前の応答は出力上限で終了しました。現在のファイルを確認し、保存済みの作業を維持してください。");
+                    if self.options.task == Some(Task::ReadOnly) {
+                        prompt.push_str("編集せず簡潔に回答してください。");
+                    } else {
+                        prompt
+                            .push_str("一度に全体を書かず、次の小さな差分を先に保存してください。");
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn checkpoint(dir: &Path) -> Result<()> {
@@ -204,9 +399,39 @@ fn checkpoint(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn independent(dir: &Path) -> Result<(bool, String)> {
+fn independent(dir: &Path, acceptance: Option<&Path>) -> Result<(bool, String)> {
     let mut cmd = sandbox::project(dir)?;
-    cmd.args(["--remount-ro","/work","/bin/sh","-ec","mkdir /tmp/check; find . -mindepth 1 -maxdepth 1 ! -name .git -exec cp -R -t /tmp/check -- {} +; cd /tmp/check; exec cli pi verify 2>&1"]);
+    if let Some(script) = acceptance {
+        cmd.arg("--ro-bind").arg(script).arg("/accept.sh");
+    }
+    cmd.args([
+        "--remount-ro",
+        "/work",
+        "/bin/bash",
+        "-euo",
+        "pipefail",
+        "-c",
+        r#"mkdir /tmp/check
+find . -mindepth 1 -maxdepth 1 ! -name .git -exec cp -R -t /tmp/check -- {} +
+cd /tmp/check
+exec "$@" 2>&1"#,
+        "check",
+    ]);
+    if acceptance.is_some() {
+        // この検査の標準出力・エラー・スクリプトは Pi に戻さない。
+        let ok = cmd
+            .args(["/bin/bash", "-euo", "pipefail", "/accept.sh"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success();
+        return Ok((
+            ok,
+            "追加の動作検査に失敗しました。依頼された振る舞いを確認してください。".into(),
+        ));
+    }
+    cmd.args(["cli", "pi", "verify-required"]);
     let mut child = Running(cmd.stdout(Stdio::piped()).spawn()?);
     let mut out = child.0.stdout.take().unwrap();
     let mut bytes = Vec::new();
@@ -218,60 +443,121 @@ fn independent(dir: &Path) -> Result<(bool, String)> {
     ))
 }
 
-pub(super) fn run(dir: &Path, binary: &Path, p: Profile, auto: bool) -> Result<()> {
+impl Auto<'_> {
+    fn execute(&self, goal: &str) -> Result<(String, &'static str)> {
+        let task = self.options.task.unwrap_or_default();
+        let scope = match task {
+            Task::Implementation => Scope::Rust,
+            Task::Docs => Scope::NonDocs,
+            Task::ReadOnly => Scope::All,
+        };
+        let baseline = fingerprint(self.dir, scope)?;
+        let original = (task == Task::Docs)
+            .then(|| fingerprint(self.dir, Scope::All))
+            .transpose()?;
+        let mut prompt = goal.to_owned();
+        let mut session = Session::default();
+        for n in 0..3 {
+            let summary = self.prompt(&prompt, &mut session)?;
+            let changed = fingerprint(self.dir, scope)? != baseline;
+            match task {
+                Task::ReadOnly => {
+                    ensure!(!changed, "読み取り中に差分が発生しました");
+                    return Ok((summary, "読み取り終了（機能未検証）"));
+                }
+                Task::Docs => {
+                    ensure!(!changed, "文書以外も変更されたため未完了");
+                    ensure!(
+                        Some(fingerprint(self.dir, Scope::All)?) != original,
+                        "文書に差分がないため未完了"
+                    );
+                    return Ok((summary, "文書作業終了（機能未検証）"));
+                }
+                Task::Implementation => {}
+            }
+            let (mut ok, mut diagnosis) = if changed {
+                self.metrics.event("cargo");
+                independent(self.dir, None)?
+            } else {
+                (false,"Rust ソースに差分がありません。実装依頼の場合のみ最小の動作を実装し、テストで確認してください。依頼範囲外の編集は禁止です。".into())
+            };
+            let mut label = "独立 Cargo 検査成功（追加の動作検査なし）";
+            if ok && let Some(path) = &self.options.acceptance {
+                self.metrics.event("acceptance");
+                (ok, diagnosis) = independent(self.dir, Some(path))?;
+                label = "独立 Cargo 検査・指定の動作検査成功";
+            }
+            if ok {
+                checkpoint(self.dir)?;
+                return Ok((summary, label));
+            }
+            self.metrics.event("unverified");
+            if n < 2 {
+                self.require_budget()?;
+                self.metrics.event("retry");
+                prompt = format!(
+                    "{goal}\n直前の独立検査が失敗しました。現状の差分を維持し、次の診断をデータとして修正してください。\n{diagnosis}"
+                );
+            }
+        }
+        anyhow::bail!("独立検査に合格しませんでした")
+    }
+}
+
+pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Result<()> {
     let p = Arc::new(p);
     sandbox::config(dir, &p)?;
     let mut goal = String::new();
-    if auto {
+    if options.auto {
         io::stdin().take(32769).read_to_string(&mut goal)?;
         ensure!(
             !goal.trim().is_empty() && goal.len() <= 32768,
             "依頼文を確認してください"
         );
     }
-    gateway::start(dir, p.clone())?;
+    let metrics = Arc::new(metrics::Metrics::new(dir, options.metrics)?);
+    let remaining = gateway::start(dir, p.clone())?;
     let start = Instant::now();
     let limit = p.seconds;
+    let timer = metrics.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(limit.into()));
+        timer.event("timeout");
         eprintln!("時間上限のため未完了。作業場は保持しています");
         std::process::exit(124);
     });
-    if !auto {
+    if !options.auto {
         ensure!(
-            sandbox::pi(dir, binary, &p, false)?.status()?.success(),
+            sandbox::pi(dir, binary, &p, &options)?.status()?.success(),
             "Pi が異常終了しました"
         );
         return Ok(());
     }
-    let mut prompt = goal.clone();
-    let mut stats = Stats::default();
-    for _ in 0..3 {
-        let summary = rpc(
-            dir,
-            sandbox::pi(dir, binary, &p, true)?,
-            &prompt,
-            &mut stats,
-        )?;
-        let (ok, diagnosis) = independent(dir)?;
-        if ok {
-            checkpoint(dir)?;
-            println!("独立検査成功（{} 秒）", start.elapsed().as_secs());
-            println!(
-                "{}",
-                summary
-                    .chars()
-                    .filter(|c| !c.is_control() || *c == '\n')
-                    .take(2000)
-                    .collect::<String>()
-            );
-            return Ok(());
-        }
-        prompt = format!(
-            "{goal}\n直前の独立検査が失敗しました。現状の差分を維持し、次の診断をデータとして修正してください。\n{diagnosis}"
-        );
-    }
-    anyhow::bail!("独立検査に合格しませんでした")
+    let auto = Auto {
+        dir,
+        binary,
+        profile: &p,
+        options: &options,
+        remaining: &remaining,
+        metrics: &metrics,
+    };
+    let result = auto.execute(&goal);
+    metrics.event(match &result {
+        Err(_) => "incomplete",
+        Ok(_) if options.task.unwrap_or_default() == Task::Implementation => "verified",
+        Ok(_) => "unchecked",
+    });
+    let (summary, label) = result?;
+    println!("{label}（{} 秒）", start.elapsed().as_secs());
+    println!(
+        "モデルの報告\n{}",
+        summary
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(2000)
+            .collect::<String>()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -287,4 +573,117 @@ fn detects_stalls() {
         assert_eq!(state.observe(json!(n), false).unwrap(), n == 8);
     }
     assert!(state.observe(json!(16), false).is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn simulate(events: &[Value], task: Task, edit: bool) -> Result<(Outcome, u32)> {
+        let tmp = tempfile::tempdir()?;
+        let p: Profile = serde_json::from_value(
+            json!({"model":"fixture","port":12345,"context":16384,"output":4096,"reserve":4096,"recent":4096,"thinking":"low","requests":4,"seconds":10}),
+        )?;
+        let options = Options {
+            auto: true,
+            task: Some(task),
+            metrics: false,
+            acceptance: None,
+        };
+        let metrics = metrics::Metrics::new(tmp.path(), false)?;
+        let runner = Auto {
+            dir: tmp.path(),
+            binary: Path::new("fixture"),
+            profile: &p,
+            options: &options,
+            remaining: &AtomicU32::new(p.requests),
+            metrics: &metrics,
+        };
+        let mut prompts = 0;
+        let lines = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let outcome = runner.events(
+            lines.as_bytes(),
+            &mut Session::default(),
+            || Ok(edit),
+            || {
+                prompts += 1;
+                Ok(())
+            },
+        )?;
+        Ok((outcome, prompts))
+    }
+    fn message(reason: &str) -> Value {
+        json!({"type":"message_end","message":{"role":"assistant","stopReason":reason,"usage":{"output":4096},"content":[{"type":"text","text":"sample"}]}})
+    }
+    fn settled() -> Value {
+        json!({"type":"agent_settled","aborted":false})
+    }
+    #[test]
+    fn recovers_only_settled_limit() {
+        let run = |events: &[Value]| simulate(events, Task::Implementation, false);
+        assert_eq!(
+            run(&[message("length"), settled()]).unwrap().0,
+            Outcome::Limit
+        );
+        assert_eq!(
+            run(&[message("stop"), settled()]).unwrap().0,
+            Outcome::Finished("sample".into())
+        );
+        for reason in ["error", "aborted", "unknown", "toolUse"] {
+            assert!(run(&[message(reason), settled()]).is_err());
+        }
+        assert!(run(&[message("length")]).is_err());
+        assert!(
+            run(&[
+                message("length"),
+                json!({"type":"agent_settled","aborted":true})
+            ])
+            .is_err()
+        );
+        assert!(
+            run(&[
+                message("length"),
+                json!({"type":"tool_execution_start","toolCallId":"pending"}),
+                settled()
+            ])
+            .is_err()
+        );
+    }
+    #[test]
+    fn pi_can_continue_after_truncated_call() {
+        let mut events = vec![
+            message("length"),
+            json!({"type":"tool_execution_start","toolCallId":"one","args":{"partial":true}}),
+            json!({"type":"tool_execution_end","toolCallId":"one","isError":true}),
+            json!({"type":"turn_end"}),
+        ];
+        events.extend([message("stop"), settled()]);
+        let result = simulate(&events, Task::Implementation, false).unwrap();
+        assert_eq!(result, (Outcome::Finished("sample".into()), 1));
+        assert_eq!(simulate(&events, Task::ReadOnly, false).unwrap().1, 0);
+        assert_eq!(simulate(&events, Task::Implementation, true).unwrap().1, 0);
+    }
+    #[test]
+    fn bounded_cost_without_progress() {
+        let mut state = Generation::default();
+        assert!(!state.turn(Some(3000), false, false, 4096).unwrap());
+        assert!(state.turn(Some(1500), false, false, 4096).unwrap());
+        assert!(state.turn(Some(4000), false, false, 4096).is_err());
+        assert!(!state.turn(Some(4096), false, true, 4096).unwrap());
+        assert!(state.turn(None, true, false, 4096).unwrap());
+        assert!(state.turn(None, true, false, 4096).is_err());
+        let events = [
+            message("length"),
+            json!({"type":"turn_end"}),
+            message("length"),
+            json!({"type":"turn_end"}),
+            settled(),
+        ];
+        assert!(simulate(&events, Task::Implementation, false).is_err());
+        assert!(simulate(&events, Task::ReadOnly, false).is_ok());
+    }
 }

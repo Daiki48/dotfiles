@@ -138,7 +138,7 @@ pub(super) fn config(dir: &Path, p: &Profile) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, auto: bool) -> Result<Command> {
+pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, options: &Options) -> Result<Command> {
     ensure!(Path::new("/usr/bin/socat").is_file(), "socat が必要です");
     let mut cmd = project(dir)?;
     cmd.arg("--ro-bind")
@@ -154,13 +154,32 @@ pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, auto: bool) -> Result<C
             .arg(dir.join(file))
             .arg(format!("/agent/{file}"));
     }
+    let task = options.task.unwrap_or_default();
+    let mut instructions = String::from(
+        "プロジェクトの規約と依頼範囲を守る。差分編集を優先し、必要な箇所だけ読む。破壊操作・認証・公開は行わない。未検証や失敗は明記する。",
+    );
+    if task == Task::Implementation {
+        instructions.push_str("Rust は cli pi verify で検査し、失敗時は原因を修正する。");
+        if options.auto {
+            instructions.push_str("まず最小の動く部分を短い編集で保存する。一度に全体を書かず、機能ごとに小さく編集し、依頼の動作を確かめるテストを実行する。");
+        }
+    } else if task == Task::ReadOnly {
+        cmd.args(["--remount-ro", "/work"]);
+        instructions.push_str("読み取りと報告のみ。ファイルを変更しない。");
+    } else {
+        instructions.push_str("文書のみを編集し、実装やテストには手を加えない。");
+    }
+    let tools = if task == Task::ReadOnly {
+        "read,bash"
+    } else {
+        "read,bash,edit,write"
+    };
     cmd.args(["--setenv","PI_OFFLINE","1","/bin/sh","-ec",
         "socat TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/api >/dev/null 2>&1 & exec /usr/bin/cli pi enter -- \"$@\"",
         "pi","--agent-dir","/agent","--offline","--no-approve","--no-extensions","--no-mcp","--no-skills",
-        "--no-prompt-templates","--no-themes","--no-session","--tools","read,bash,edit,write","--model"])
-        .arg(format!("local/{}",p.model)).args(["--thinking",&p.thinking,"--append-system-prompt",
-        "プロジェクトの規約と依頼範囲を守る。差分編集を優先し、必要な箇所だけ読む。Rust は cli pi verify で検査し、失敗時は原因を修正する。破壊操作・認証・公開は行わない。未検証や失敗は明記する。"]);
-    if auto {
+        "--no-prompt-templates","--no-themes","--no-session","--tools",tools,"--model"])
+        .arg(format!("local/{}",p.model)).args(["--thinking",&p.thinking,"--append-system-prompt",&instructions]);
+    if options.auto {
         cmd.args(["--mode", "rpc"]);
     }
     Ok(cmd)
