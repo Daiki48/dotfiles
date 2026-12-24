@@ -162,6 +162,7 @@ fn instructions(task: Task, auto: bool) -> String {
             "レビューでは指定された対象に絞り、指摘ごとに仕様の根拠、期待値、実装の挙動を照合する。",
             "静的レビューでは最小の反例を選び、仕様とコードを別々に手で追って出力を確かめる。未確認の行番号は書かない。",
             "関数の戻り値と呼び出し元の変数を区別し、出力元を確かめる。",
+            "文字列の反例では入力・期待値・実際の出力を同じ表記で示し、エスケープ表記と実際の文字を区別する。",
             "静的レビューだけを頼まれたら、完了判定の対象はレビュー作業。対象コードの合否とは別に報告する。",
             "依頼された調査と報告をすべて済ませたら「レビュー完了」と明記する。不具合の発見や指示どおりの未実行は未完了の理由にならない。",
             "調査が不足すれば未完了とし、検査を実行していなければその旨も明記する。",
@@ -272,6 +273,7 @@ fn dialog_guidance_is_separate_from_automatic_tasks() {
     assert!(dialog.contains("不具合に数えず"));
     assert!(dialog.contains("仕様とコードを別々に手で追って"));
     assert!(dialog.contains("関数の戻り値と呼び出し元の変数を区別"));
+    assert!(dialog.contains("エスケープ表記と実際の文字を区別"));
     assert!(dialog.contains("レビュー作業"));
     assert!(dialog.contains("調査が不足すれば未完了"));
     for task in [Task::Implementation, Task::Docs, Task::ReadOnly] {
