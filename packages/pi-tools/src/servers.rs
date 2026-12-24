@@ -46,6 +46,13 @@ impl Catalog {
             (1..=16).contains(&list.entries.len()),
             "候補数を確認してください"
         );
+        if list.entries.iter().any(|e| e.service.is_none()) {
+            ensure!(
+                list.lock.as_deref().is_some_and(Path::is_absolute)
+                    && list.check.as_deref().is_some_and(Path::is_absolute),
+                "自動起動には共通ロックと空き検査が必要です"
+            );
+        }
         let first = &list.entries[0].profile;
         for (i, e) in list.entries.iter().enumerate() {
             e.profile.validate()?;
@@ -164,8 +171,12 @@ impl Catalog {
                 write_new(&tmp, entry.name.as_bytes(), 0o600)?;
                 fs::rename(tmp, &last)?;
             }
-            let runtime = dir.join(format!("run-{}", unique()));
-            fs::DirBuilder::new().mode(0o700).create(&runtime)?;
+            // Unix ソケット名に使える長さを確保する。
+            let runtime = tempfile::Builder::new()
+                .prefix("run-")
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .tempdir_in(dir)?
+                .keep();
             sandbox::config(&runtime, p)?;
             write_new(
                 &runtime.join("resume.ts"),
@@ -400,6 +411,28 @@ mod tests {
         serde_json::from_value(json!({"name":"Example","program":"/usr/bin/false","profile":{
             "model":"fixture","port":port,"context":8192,"output":1024,"reserve":2048,"recent":2048,"thinking":"off","requests":4,"seconds":5
         }})).unwrap()
+    }
+
+    #[test]
+    fn launch_requires_both_capacity_check_and_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let mut config = json!({"entries":[{"name":"Example","program":"/example/server","profile":{
+            "model":"fixture","port":23456,"context":8192,"output":1024,"reserve":2048,"recent":2048,"thinking":"off","requests":4,"seconds":5
+        }}]});
+        write_new(&path, &serde_json::to_vec(&config)?, 0o600)?;
+        for (lock, check, allowed) in [
+            (None, None, false),
+            (Some("/example/lock"), None, false),
+            (None, Some("/example/check"), false),
+            (Some("/example/lock"), Some("/example/check"), true),
+        ] {
+            config["lock"] = json!(lock);
+            config["check"] = json!(check);
+            fs::write(&path, serde_json::to_vec(&config)?)?;
+            assert_eq!(Catalog::load(dir.path()).is_ok(), allowed);
+        }
+        Ok(())
     }
 
     #[test]
