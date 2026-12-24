@@ -215,6 +215,9 @@ exec "$@""#,
     }
     if options.auto {
         cmd.args(["--mode", "rpc"]);
+    } else {
+        // 入力欄を会話の直後に置き、スクロール履歴は端末に任せる。
+        cmd.args(["--tui-mode", "regular"]);
     }
     Ok(cmd)
 }
