@@ -121,5 +121,13 @@ vim.o.clipboard = 'unnamedplus'
 
 [Pi の導入と非公開設定](../../docs/pi.ja.md)を済ませ、信頼できる Git リポジトリで
 `:Pi` を実行する。`:Codex` と同様に現在のウィンドウで端末が開き、すぐ入力できる。
-Neovim の作業ディレクトリを起点に dotfiles の `target/release/cli pi run` を起動する。
-Pi は HEAD から作った専用 worktree で作業する。未コミットの変更は引き継がない。
+Neovim の作業ディレクトリを起点に `cli pi run --dialog` を起動する。
+初回は HEAD から専用 worktree を作り、次回は同じ HEAD で前回の作業場と会話の抜粋を復元する。
+元の checkout の未コミット変更は取り込まない。
+
+- Pi の入力欄で `/resume` を実行し、番号と Enter で以前の対話と作業場に戻る。空の Enter でキャンセルする。
+- `:PiNew` は履歴を残したまま新しく始める。`:PiPrivate` は履歴を読み書きしない。
+- `:PiForget` は現在のプロジェクトの全対話履歴を空にする。どのモードでも作業ファイルは残る。
+
+履歴は最終使用から 7 日、最大 9 件。会話の一部をローカルに平文で保存するため、秘密は入力しない。
+[保存範囲と復元の制限](../../docs/pi.ja.md#neovim-で対話を続ける)を参照。

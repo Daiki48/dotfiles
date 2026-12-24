@@ -21,7 +21,7 @@ pub(super) fn id(value: &str) -> Result<String, String> {
     }
 }
 
-fn lock(dir: &Path) -> Result<fs::File> {
+pub(super) fn lock(dir: &Path) -> Result<fs::File> {
     private(dir, true)?;
     let file = fs::File::open(dir)?;
     file.try_lock().context("作業場を排他利用できません")?;
@@ -104,19 +104,34 @@ struct Record {
     summary: Summary,
 }
 
-// 未信頼の作業場内では Git を起動しない。呼び出し元の登録情報で基点も照合する。
-fn binding(dir: &Path, acceptance: Option<&Path>) -> Result<[u8; 32]> {
+fn git(args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("HOME", env::var_os("HOME").context("HOME が必要です")?)
+        .args(args)
+        .output()?;
+    ensure!(out.status.success(), "プロジェクトを確認できません");
+    Ok(out.stdout)
+}
+
+pub(super) fn project() -> Result<String> {
     use std::os::unix::ffi::OsStrExt;
-    let git = |args: &[&str]| -> Result<Vec<u8>> {
-        let out = Command::new("/usr/bin/git")
-            .env_clear()
-            .env("PATH", "/usr/bin")
-            .env("HOME", env::var_os("HOME").context("HOME が必要です")?)
-            .args(args)
-            .output()?;
-        ensure!(out.status.success(), "プロジェクトを確認できません");
-        Ok(out.stdout)
-    };
+    let path = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let meta = fs::metadata(std::ffi::OsStr::from_bytes(
+        path.strip_suffix(b"\n")
+            .context("Git の管理領域が不正です")?,
+    ))?;
+    let mut hash = Sha256::new();
+    hash.update(path);
+    hash.update(meta.dev().to_le_bytes());
+    hash.update(meta.ino().to_le_bytes());
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+// 未信頼の作業場内では Git を起動しない。呼び出し元の登録情報で基点も照合する。
+pub(super) fn binding(dir: &Path, acceptance: Option<&Path>) -> Result<[u8; 32]> {
+    use std::os::unix::ffi::OsStrExt;
     let head = git(&["rev-parse", "--verify", "HEAD"])?;
     let work = dir.join("work");
     let meta = fs::symlink_metadata(&work)?;
@@ -257,6 +272,8 @@ mod tests {
     fn only_selected_implementation_runs_record_progress() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let options = Options {
+            dialog: false,
+            new_dialog: false,
             auto: true,
             task: None,
             save: false,
