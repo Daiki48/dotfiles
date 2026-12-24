@@ -124,6 +124,9 @@ vim.o.clipboard = 'unnamedplus'
 Neovim の作業ディレクトリを起点に `cli pi run --dialog` を起動する。
 初回は HEAD から専用 worktree を作り、次回は同じ HEAD で前回の作業場と会話の抜粋を復元する。
 元の checkout の未コミット変更は取り込まない。
+入力欄は会話の直後に続く。過去の出力は端末モードで `Ctrl-\` の後に `Ctrl-N` を押し、
+`Ctrl-U` や `gg` で遡る。`G` で末尾へ戻り、`i` で入力を再開する。
+端末のスクロール履歴は無保存モードでもバッファに残る。
 
 - Pi の入力欄で `/resume` を実行し、番号と Enter で以前の対話と作業場に戻る。空の Enter でキャンセルする。
 - `:PiNew` は履歴を残したまま新しく始める。`:PiPrivate` は履歴を読み書きしない。
