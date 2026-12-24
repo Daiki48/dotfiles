@@ -155,6 +155,15 @@ fn instructions(task: Task, auto: bool) -> String {
     } else {
         instructions.push_str("文書のみを編集し、実装やテストには手を加えない。");
     }
+    if !auto && task == Task::Implementation {
+        instructions.push_str(concat!(
+            "中断後は最新の依頼を読み、訂正後の仕様と現在のファイルから実装済み・残件を区別する。",
+            "確認だけなら停止を維持し編集しない。残件の実装を明示されたら、その範囲に限り前の停止は終了。実装済みの部分は書き直さない。",
+            "CLI の接続だけが残っていれば既存の関数を呼び、指定のオプションだけを追加する。指定のない位置引数は加えず、他の動作は変えない。",
+            "表示を切り替えるオプションでは通常出力を混ぜず、複数行の入力で標準出力全体を期待値と照合する。",
+            "既存テストの成功だけで完了とせず、残件の実装と検査を確かめてから報告する。",
+        ));
+    }
     if !auto {
         instructions.push_str(concat!(
             "この作業場に Git はない。git status や git diff を含む Git 操作は試さず、対象ファイルを直接読んで確認する。",
@@ -264,6 +273,12 @@ exec "$@""#,
 #[test]
 fn dialog_guidance_is_separate_from_automatic_tasks() {
     let dialog = instructions(Task::Implementation, false);
+    assert!(dialog.contains("確認だけなら停止を維持"));
+    assert!(dialog.contains("その範囲に限り前の停止は終了"));
+    assert!(dialog.contains("標準出力全体"));
+    for task in [Task::Docs, Task::ReadOnly] {
+        assert!(!instructions(task, false).contains("前の停止は終了"));
+    }
     assert!(dialog.contains("Git 操作は試さず"));
     assert!(dialog.contains("元の結果と一字ずつ照合"));
     assert!(dialog.contains("指摘ごとに仕様の根拠"));
@@ -278,6 +293,7 @@ fn dialog_guidance_is_separate_from_automatic_tasks() {
     assert!(dialog.contains("調査が不足すれば未完了"));
     for task in [Task::Implementation, Task::Docs, Task::ReadOnly] {
         let auto = instructions(task, true);
+        assert!(!auto.contains("前の停止は終了"));
         assert!(!auto.contains("Git 操作は試さず"));
         assert!(!auto.contains("指摘ごとに仕様の根拠"));
         assert!(!auto.contains("静的レビュー"));
