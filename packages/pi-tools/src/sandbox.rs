@@ -166,6 +166,7 @@ fn instructions(task: Task, auto: bool) -> String {
             "回答前に各指摘を再点検する。CLI の別名を要求するには呼び出し方の明示が必要。",
             "根拠が曖昧な要件は不具合に数えず、必要なら確認事項に分ける。",
             "最小の反例を選び、仕様とコードを別々に手で追って出力を確かめる。箇所は該当コードで示し、未確認の行番号は書かない。",
+            "関数の戻り値と呼び出し元の変数を区別し、各出力がどの時点のどの値か確かめる。",
             "静的レビューだけを頼まれたら、完了判定の対象はレビュー作業。対象コードの合否とは別に報告する。",
             "依頼された調査と報告をすべて済ませたら「レビュー完了」と明記する。不具合の発見や指示どおりの未実行は未完了の理由にならない。",
             "調査が不足すれば未完了とし、検査を実行していなければその旨も明記する。",
@@ -270,6 +271,7 @@ fn dialog_guidance_is_separate_from_automatic_tasks() {
     assert!(dialog.contains("別の呼び出し方が明記"));
     assert!(dialog.contains("不具合に数えず"));
     assert!(dialog.contains("仕様とコードを別々に手で追って"));
+    assert!(dialog.contains("関数の戻り値と呼び出し元の変数を区別"));
     assert!(dialog.contains("レビュー作業"));
     assert!(dialog.contains("調査が不足すれば未完了"));
     for task in [Task::Implementation, Task::Docs, Task::ReadOnly] {
