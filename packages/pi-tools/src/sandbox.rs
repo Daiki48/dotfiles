@@ -141,6 +141,30 @@ pub(super) fn config(dir: &Path, p: &Profile) -> Result<()> {
     Ok(())
 }
 
+fn instructions(task: Task, auto: bool) -> String {
+    let mut instructions = String::from(
+        "プロジェクトの規約と依頼範囲を守る。差分編集を優先し、必要な箇所だけ読む。破壊操作・認証・公開は行わない。未検証や失敗は明記する。",
+    );
+    if task == Task::Implementation {
+        instructions.push_str("Rust は cli pi verify で検査し、失敗時は原因を修正する。");
+        if auto {
+            instructions.push_str("まず最小の動く部分を短い編集で保存する。一度に全体を書かず、機能ごとに小さく編集し、依頼の動作を確かめるテストを実行する。");
+        }
+    } else if task == Task::ReadOnly {
+        instructions.push_str("読み取りと報告のみ。ファイルを変更しない。");
+    } else {
+        instructions.push_str("文書のみを編集し、実装やテストには手を加えない。");
+    }
+    if !auto {
+        instructions.push_str(concat!(
+            "この作業場に Git はない。git status や git diff を含む Git 操作は試さず、対象ファイルを直接読んで確認する。",
+            "レビューでは明示された仕様と推測を区別し、内部の関数名だけを根拠にコマンドや引数の不足を不具合としない。",
+            "静的レビューの依頼は、実行せずに求められた調査と報告を済ませれば完了。実行していないことも明記する。",
+        ));
+    }
+    instructions
+}
+
 pub(super) fn pi(
     dir: &Path,
     runtime: &Path,
@@ -165,19 +189,9 @@ pub(super) fn pi(
             .arg(format!("/agent/{file}"));
     }
     let task = options.task.unwrap_or_default();
-    let mut instructions = String::from(
-        "プロジェクトの規約と依頼範囲を守る。差分編集を優先し、必要な箇所だけ読む。破壊操作・認証・公開は行わない。未検証や失敗は明記する。",
-    );
-    if task == Task::Implementation {
-        instructions.push_str("Rust は cli pi verify で検査し、失敗時は原因を修正する。");
-        if options.auto {
-            instructions.push_str("まず最小の動く部分を短い編集で保存する。一度に全体を書かず、機能ごとに小さく編集し、依頼の動作を確かめるテストを実行する。");
-        }
-    } else if task == Task::ReadOnly {
+    let instructions = instructions(task, options.auto);
+    if task == Task::ReadOnly {
         cmd.args(["--remount-ro", "/work"]);
-        instructions.push_str("読み取りと報告のみ。ファイルを変更しない。");
-    } else {
-        instructions.push_str("文書のみを編集し、実装やテストには手を加えない。");
     }
     let tools = if task == Task::ReadOnly {
         "read,bash"
@@ -234,6 +248,20 @@ exec "$@""#,
         cmd.args(["--tui-mode", "regular"]);
     }
     Ok(cmd)
+}
+
+#[cfg(test)]
+#[test]
+fn dialog_guidance_is_separate_from_automatic_tasks() {
+    let dialog = instructions(Task::Implementation, false);
+    assert!(dialog.contains("Git 操作は試さず"));
+    assert!(dialog.contains("静的レビュー"));
+    for task in [Task::Implementation, Task::Docs, Task::ReadOnly] {
+        let auto = instructions(task, true);
+        assert!(!auto.contains("Git 操作は試さず"));
+        assert!(!auto.contains("静的レビュー"));
+    }
+    assert!(instructions(Task::Implementation, true).contains("テストを実行する"));
 }
 
 #[cfg(test)]
