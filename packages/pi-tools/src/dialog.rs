@@ -229,7 +229,7 @@ fn seed(mut file: &File, lines: &[Line], model: &str) -> Result<()> {
 pub(super) struct Dialog {
     pub(super) session: PathBuf,
     dir: PathBuf,
-    guard: File,
+    guard: Option<File>,
     entries: Vec<History>,
 }
 
@@ -274,7 +274,29 @@ fn load(dir: &Path, time: u64) -> Result<Vec<History>> {
     Ok(entries)
 }
 
+pub(super) enum Next {
+    Resume,
+    Model,
+    Quit,
+}
+
 impl Dialog {
+    pub(super) fn temporary(root: &Path) -> Result<Self> {
+        let session = new_work(root)?;
+        let work = session.file_name().unwrap().to_string_lossy().into_owned();
+        Ok(Self {
+            session,
+            dir: root.to_owned(),
+            guard: None,
+            entries: vec![History {
+                updated: now()?,
+                work,
+                binding: [0; 32],
+                lines: vec![],
+            }],
+        })
+    }
+
     pub(super) fn open(root: &Path, new: bool) -> Result<Self> {
         let dir = project_dir(root)?;
         let guard = memory::lock(&dir)?;
@@ -302,12 +324,15 @@ impl Dialog {
         Ok(Self {
             session,
             dir,
-            guard,
+            guard: Some(guard),
             entries,
         })
     }
 
     fn save(&mut self) -> Result<()> {
+        let Some(guard) = &self.guard else {
+            return Ok(());
+        };
         let temp = self.dir.join(PENDING);
         if temp.try_exists()? {
             private(&temp, false)?;
@@ -323,11 +348,11 @@ impl Dialog {
         serde_json::to_writer(&mut file, &self.entries)?;
         file.sync_all()?;
         fs::rename(&temp, self.dir.join(HISTORY))?;
-        self.guard.sync_all()?;
+        guard.sync_all()?;
         Ok(())
     }
 
-    fn choose(&mut self) -> Result<()> {
+    pub(super) fn choose(&mut self) -> Result<()> {
         let root = self.dir.parent().unwrap();
         eprintln!("\n対話を選択（番号と Enter、空 Enter でキャンセル）");
         let mut choices = Vec::new();
@@ -386,19 +411,20 @@ impl Dialog {
             include_bytes!("resume.ts"),
             0o600,
         )?;
-        while self.launch(runtime, binary, p, options)? {
+        while let Next::Resume = self.launch(runtime, binary, p, options, None)? {
             self.choose()?;
         }
         Ok(())
     }
 
-    fn launch(
+    pub(super) fn launch(
         &mut self,
         runtime: &Path,
         binary: &Path,
         p: &Profile,
         options: &Options,
-    ) -> Result<bool> {
+        mut server: Option<&mut servers::Server>,
+    ) -> Result<Next> {
         eprintln!(
             "現在の作業場は ~/.pi-local/{}/work です",
             self.entries[0].work
@@ -406,7 +432,7 @@ impl Dialog {
         let tmp = tempfile::NamedTempFile::new_in("/dev/shm")?;
         let mut cmd = sandbox::pi(&self.session, runtime, binary, p, options, Some(tmp.path()))?;
         let mut child = cmd.spawn()?;
-        let result = (|| -> Result<bool> {
+        let result = (|| -> Result<Next> {
             let start = Instant::now();
             while tmp.as_file().metadata()?.len() == 0 {
                 ensure!(
@@ -443,7 +469,16 @@ impl Dialog {
                     const MARKER: &[u8] = b"{\"type\":\"choose_dialog\"}\n";
                     let mut tail = [0; MARKER.len()];
                     file.read_exact_at(&mut tail, len.saturating_sub(MARKER.len() as u64))?;
-                    return Ok(tail == MARKER);
+                    return Ok(if tail == MARKER {
+                        Next::Resume
+                    } else if &tail == b"{\"type\":\"choose_models\"}\n" {
+                        Next::Model
+                    } else {
+                        Next::Quit
+                    });
+                }
+                if let Some(server) = server.as_deref_mut() {
+                    server.alive()?;
                 }
                 thread::sleep(Duration::from_millis(200));
             }

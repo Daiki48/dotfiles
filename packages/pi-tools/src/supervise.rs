@@ -654,6 +654,17 @@ impl Auto<'_> {
     }
 }
 
+pub(super) fn timeout(limit: u32, timer: Option<Arc<metrics::Metrics>>) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(limit.into()));
+        if let Some(timer) = timer {
+            timer.event("timeout");
+        }
+        eprintln!("時間上限のため未完了。作業場は保持しています");
+        std::process::exit(124);
+    });
+}
+
 pub(super) fn run(
     dir: &Path,
     binary: &Path,
@@ -691,14 +702,7 @@ pub(super) fn run(
         meter.event(if accepted { "request" } else { "budget" });
     })?;
     let start = Instant::now();
-    let limit = p.seconds;
-    let timer = metrics.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(limit.into()));
-        timer.event("timeout");
-        eprintln!("時間上限のため未完了。作業場は保持しています");
-        std::process::exit(124);
-    });
+    timeout(p.seconds, Some(metrics.clone()));
     if let Some(dialog) = dialog {
         return dialog.interact(&runtime, binary, &p, &options);
     }

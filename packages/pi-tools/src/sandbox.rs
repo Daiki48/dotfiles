@@ -183,6 +183,17 @@ pub(super) fn pi(
     };
     cmd.args(["--setenv", "PI_OFFLINE", "1"]);
     if let Some(path) = dialog {
+        if runtime.join("managed").is_file() {
+            cmd.args([
+                "--setenv",
+                "PI_LOCAL_MENU",
+                if options.dialog || options.new_dialog {
+                    "saved"
+                } else {
+                    "private"
+                },
+            ]);
+        }
         // ホストが一時ファイルの名前を外すまで、Pi に会話を書かせない。
         cmd.arg("--ro-bind")
             .arg(runtime.join("resume.ts"))
