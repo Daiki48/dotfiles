@@ -7,6 +7,7 @@ mod memory;
 mod metrics;
 mod pty;
 mod sandbox;
+mod servers;
 mod supervise;
 mod verify;
 
@@ -93,7 +94,7 @@ pub enum Action {
     Verify,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     model: String,
@@ -240,6 +241,18 @@ pub fn run(action: Action) -> Result<()> {
                     path.is_file() && path.extension().is_some_and(|s| s == "sh"),
                     "動作検査には .sh ファイルを指定してください"
                 );
+            }
+            if !options.auto
+                && let Some(list) = servers::Catalog::load(&root)?
+            {
+                let binary = install::current(&root)?;
+                let mut dialog = if options.dialog || options.new_dialog {
+                    dialog::Dialog::open(&root, options.new_dialog)?
+                } else {
+                    dialog::Dialog::temporary(&root)?
+                };
+                let dir = dialog.session.clone();
+                return list.interact(&mut dialog, &dir, &binary, &options);
             }
             let path = root.join("profile.json");
             private(&path, false)?;

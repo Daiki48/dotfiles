@@ -4,12 +4,19 @@ import { appendFileSync } from "node:fs";
 export default function (pi) {
   pi.on("session_start", (_, ctx) => {
     ctx.ui.onTerminalInput((data) => {
-      if (data !== "\r" || ctx.ui.getEditorText().trim() !== "/resume") return;
+      if (data !== "\r") return;
+      const input = ctx.ui.getEditorText().trim();
+      const model = input === "/model" && process.env.PI_LOCAL_MENU;
+      if (!model && input !== "/resume") return;
+      if (!model && process.env.PI_LOCAL_MENU === "private") {
+        ctx.ui.notify("無保存では再開できません", "warning");
+        return { consume: true };
+      }
       if (!ctx.isIdle()) {
         ctx.ui.notify("応答が終わってから切り替えてください", "warning");
       } else {
         ctx.ui.setEditorText("");
-        appendFileSync("/dialog.jsonl", '{"type":"choose_dialog"}\n');
+        appendFileSync("/dialog.jsonl", model ? '{"type":"choose_models"}\n' : '{"type":"choose_dialog"}\n');
         ctx.shutdown();
       }
       return { consume: true };

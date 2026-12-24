@@ -608,6 +608,7 @@ name = "pi-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chunked_transfer",
  "clap",
  "landlock",
  "libc",

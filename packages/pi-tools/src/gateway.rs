@@ -66,7 +66,7 @@ fn extract(bytes: &[u8], id: &str) -> Result<String> {
     Ok(key.to_owned())
 }
 
-fn forward(req: &mut Request, p: &Profile, key: Option<&str>) -> Result<ureq::Response> {
+fn payload(req: &mut Request, p: &Profile) -> Result<Vec<u8>> {
     ensure!(
         req.method() == &Method::Post && req.url() == "/v1/chat/completions",
         "許可されていない操作"
@@ -113,6 +113,11 @@ fn forward(req: &mut Request, p: &Profile, key: Option<&str>) -> Result<ureq::Re
     }
     filtered.insert("max_tokens".into(), p.output.into());
     filtered.insert("chat_template_kwargs".into(),serde_json::json!({"enable_thinking":p.thinking!="off","reasoning_effort":if p.thinking=="off" {"none"}else{&p.thinking}}));
+    Ok(serde_json::to_vec(&filtered)?)
+}
+
+fn forward(req: &mut Request, p: &Profile, key: Option<&str>) -> Result<ureq::Response> {
+    let data = payload(req, p)?;
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -125,10 +130,51 @@ fn forward(req: &mut Request, p: &Profile, key: Option<&str>) -> Result<ureq::Re
         request = request.set("Authorization", &format!("Bearer {key}"))
     }
     let response = request
-        .send_bytes(&serde_json::to_vec(&filtered)?)
+        .send_bytes(&data)
         .map_err(|_| anyhow::anyhow!("推論失敗"))?;
     ensure!(response.status() == 200, "推論失敗");
     Ok(response)
+}
+
+pub(super) fn managed(
+    dir: &Path,
+    p: &Profile,
+    pid: u32,
+    budget: Arc<AtomicU32>,
+) -> Result<Arc<()>> {
+    let server =
+        Server::http_unix(&dir.join("api")).map_err(|_| anyhow::anyhow!("中継を開始できません"))?;
+    write_new(&dir.join("managed"), b"", 0o600)?;
+    let guard = Arc::new(());
+    let active = Arc::downgrade(&guard);
+    let p = p.clone();
+    std::thread::spawn(move || {
+        while active.strong_count() > 0 {
+            let mut req = match server.recv_timeout(Duration::from_millis(100)) {
+                Ok(Some(req)) => req,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            if budget
+                .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
+            {
+                let _ = req.respond(Response::empty(400));
+                continue;
+            }
+            let result = payload(&mut req, &p).and_then(|data| {
+                ensure!(active.strong_count() > 0, "終了済み");
+                servers::request(&p, pid, "/v1/chat/completions", Some(&data))
+            });
+            if let Ok(reader) = result {
+                let header = Header::from_bytes("Content-Type", "text/event-stream").unwrap();
+                let _ = req.respond(Response::new(200.into(), vec![header], reader, None, None));
+            } else {
+                let _ = req.respond(Response::empty(403));
+            }
+        }
+    });
+    Ok(guard)
 }
 
 pub(super) fn start(
