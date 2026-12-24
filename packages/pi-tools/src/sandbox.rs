@@ -159,7 +159,9 @@ fn instructions(task: Task, auto: bool) -> String {
         instructions.push_str(concat!(
             "この作業場に Git はない。git status や git diff を含む Git 操作は試さず、対象ファイルを直接読んで確認する。",
             "検査報告は実際に確認した成否と件数を簡潔に示す。出力を引用するときは元の結果と一字ずつ照合する。",
-            "レビューでは指定された対象に絞る。関数と CLI の仕様は区別し、曖昧な要件は不具合と断定せず確認事項に分ける。",
+            "レビューでは指定された対象に絞り、指摘ごとに仕様の根拠、期待値、実装の挙動を照合する。",
+            "関数名は同名の CLI 引数を要求する根拠にならない。別の呼び出し方を必須とする記述があればそれも検証する。",
+            "根拠が曖昧な要件は不具合に数えず、必要なら確認事項に分ける。",
             "静的レビューだけを頼まれたら、完了判定の対象はレビュー作業。対象コードの合否とは別に報告する。",
             "依頼された調査と報告をすべて済ませたら「レビュー完了」と明記する。不具合の発見や指示どおりの未実行は未完了の理由にならない。",
             "調査が不足すれば未完了とし、検査を実行していなければその旨も明記する。",
@@ -259,11 +261,15 @@ fn dialog_guidance_is_separate_from_automatic_tasks() {
     let dialog = instructions(Task::Implementation, false);
     assert!(dialog.contains("Git 操作は試さず"));
     assert!(dialog.contains("元の結果と一字ずつ照合"));
+    assert!(dialog.contains("指摘ごとに仕様の根拠"));
+    assert!(dialog.contains("関数名は同名の CLI 引数を要求する根拠にならない"));
+    assert!(dialog.contains("不具合に数えず"));
     assert!(dialog.contains("レビュー作業"));
     assert!(dialog.contains("調査が不足すれば未完了"));
     for task in [Task::Implementation, Task::Docs, Task::ReadOnly] {
         let auto = instructions(task, true);
         assert!(!auto.contains("Git 操作は試さず"));
+        assert!(!auto.contains("指摘ごとに仕様の根拠"));
         assert!(!auto.contains("静的レビュー"));
     }
     assert!(instructions(Task::Implementation, true).contains("テストを実行する"));
