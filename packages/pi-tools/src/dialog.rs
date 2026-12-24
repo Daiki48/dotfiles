@@ -168,6 +168,11 @@ fn extract(reader: impl BufRead) -> Result<Vec<Line>> {
             continue;
         }
         let msg = &entry["message"];
+        // 結果自体は保存しない。値だけを抜き出した回答も次の入力まで除外する。
+        if msg["role"] == "toolResult" {
+            blocked |= sensitive(&msg["content"].to_string());
+            continue;
+        }
         let user = match msg["role"].as_str() {
             Some("user") => true,
             Some("assistant") if !blocked && msg["stopReason"] == "stop" => false,
@@ -488,6 +493,29 @@ mod tests {
         let restored = extract(BufReader::new(file))?;
         assert!(restored == lines);
         assert!(restored[0].user && !restored[1].user && restored[2].user);
+        Ok(())
+    }
+
+    #[test]
+    fn tool_secret_blocks_echo_until_next_user_message() -> Result<()> {
+        let events = [
+            message("user", "設定を確認"),
+            message("toolResult", "PASSWORD: 1234"),
+            message("toolResult", "ok"),
+            message("assistant", "1234"),
+            message("user", "残件を確認"),
+            message("toolResult", "ok"),
+            message("assistant", "検査が未完了"),
+        ];
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines = extract(raw.as_bytes())?;
+        assert_eq!(lines.len(), 3);
+        assert!(!serde_json::to_string(&lines)?.contains("1234"));
+        assert_eq!(lines[2].text, "検査が未完了");
         Ok(())
     }
 
