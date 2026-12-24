@@ -2,6 +2,7 @@
 mod changes;
 mod gateway;
 mod install;
+mod memory;
 mod metrics;
 mod pty;
 mod sandbox;
@@ -33,6 +34,12 @@ pub struct Options {
     /// 標準入力の依頼を RPC で実行する
     #[arg(long)]
     auto: bool,
+    /// 実装の再開用に定型の進捗だけを保存する
+    #[arg(long, requires = "auto", conflicts_with = "resume")]
+    save: bool,
+    /// 作業場 ID を指定して実装を再開し、記録を更新する
+    #[arg(long, requires = "auto", value_parser = memory::id)]
+    resume: Option<String>,
     /// 自動実行の検証対象（既定は implementation）
     #[arg(long, requires = "auto")]
     task: Option<Task>,
@@ -64,6 +71,11 @@ pub enum Action {
     Rollback,
     /// 信頼済みの Git リポジトリの HEAD から専用作業場を作る
     Run(Options),
+    /// 作業場を残して再開記録を消去する
+    Forget {
+        #[arg(value_parser = memory::id)]
+        id: String,
+    },
     /// 疑似端末で実行ファイルを検査する（隔離は呼び出し側で行う）
     Pty(pty::Options),
     #[command(hide = true)]
@@ -179,7 +191,13 @@ pub fn run(action: Action) -> Result<()> {
     match action {
         Action::Install => install::activate(&root, false),
         Action::Rollback => install::activate(&root, true),
+        Action::Forget { id } => memory::forget(&root.join(id)),
         Action::Run(mut options) => {
+            ensure!(
+                !(options.save || options.resume.is_some())
+                    || options.task.unwrap_or_default() == Task::Implementation,
+                "記録は実装時のみ指定できます"
+            );
             if let Some(path) = &mut options.acceptance {
                 ensure!(
                     options.task.unwrap_or_default() == Task::Implementation,
@@ -197,6 +215,9 @@ pub fn run(action: Action) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("非公開設定を確認してください"))?;
             profile.validate()?;
             let binary = install::current(&root)?;
+            if let Some(id) = &options.resume {
+                return supervise::run(&root.join(id), &binary, profile, options);
+            }
             let id = unique();
             let session = root.join(&id);
             fs::DirBuilder::new().mode(0o700).create(&session)?;
