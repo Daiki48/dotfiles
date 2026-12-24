@@ -159,10 +159,17 @@ fn instructions(task: Task, auto: bool) -> String {
         instructions.push_str(concat!(
             "この作業場に Git はない。git status や git diff を含む Git 操作は試さず、対象ファイルを直接読んで確認する。",
             "検査報告は実際に確認した成否と件数を簡潔に示す。出力を引用するときは元の結果と一字ずつ照合する。",
-            "レビューでは指定された対象に絞る。関数と CLI の仕様は区別し、曖昧な要件は不具合と断定せず確認事項に分ける。",
+            "レビューでは指定された対象に絞り、指摘ごとに仕様の根拠、期待値、実装の挙動を照合する。",
+            "静的レビューでは最小の反例を選び、仕様とコードを別々に手で追って出力を確かめる。未確認の行番号は書かない。",
+            "関数の戻り値と呼び出し元の変数を区別し、出力元を確かめる。",
+            "文字列の反例では入力・期待値・実際の出力を同じ表記で示し、エスケープ表記と実際の文字を区別する。",
             "静的レビューだけを頼まれたら、完了判定の対象はレビュー作業。対象コードの合否とは別に報告する。",
             "依頼された調査と報告をすべて済ませたら「レビュー完了」と明記する。不具合の発見や指示どおりの未実行は未完了の理由にならない。",
             "調査が不足すれば未完了とし、検査を実行していなければその旨も明記する。",
+            "CLI のレビューは最初に仕様を「オプション」「関数」「その他の明示された呼び出し方」に分類してから判定する。",
+            "例として size 関数がある場合、「--size と size」は --size がオプション、size が関数。名前の併記だけでは位置引数の仕様にならない。",
+            "別の呼び出し方が明記された場合はそれも検証する。別名の欠如を指摘する場合は、その呼び方を要求する記述を示す。",
+            "関数名だけが根拠など、曖昧な要件は不具合に数えず、必要なら確認事項とする。",
         ));
     }
     instructions
@@ -259,11 +266,20 @@ fn dialog_guidance_is_separate_from_automatic_tasks() {
     let dialog = instructions(Task::Implementation, false);
     assert!(dialog.contains("Git 操作は試さず"));
     assert!(dialog.contains("元の結果と一字ずつ照合"));
+    assert!(dialog.contains("指摘ごとに仕様の根拠"));
+    assert!(dialog.contains("その呼び方を要求する記述を示す"));
+    assert!(dialog.contains("名前の併記だけでは位置引数"));
+    assert!(dialog.contains("別の呼び出し方が明記"));
+    assert!(dialog.contains("不具合に数えず"));
+    assert!(dialog.contains("仕様とコードを別々に手で追って"));
+    assert!(dialog.contains("関数の戻り値と呼び出し元の変数を区別"));
+    assert!(dialog.contains("エスケープ表記と実際の文字を区別"));
     assert!(dialog.contains("レビュー作業"));
     assert!(dialog.contains("調査が不足すれば未完了"));
     for task in [Task::Implementation, Task::Docs, Task::ReadOnly] {
         let auto = instructions(task, true);
         assert!(!auto.contains("Git 操作は試さず"));
+        assert!(!auto.contains("指摘ごとに仕様の根拠"));
         assert!(!auto.contains("静的レビュー"));
     }
     assert!(instructions(Task::Implementation, true).contains("テストを実行する"));
