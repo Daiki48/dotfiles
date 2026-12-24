@@ -144,6 +144,7 @@ pub(super) fn pi(
     binary: &Path,
     p: &Profile,
     options: &Options,
+    dialog: Option<&Path>,
 ) -> Result<Command> {
     ensure!(Path::new("/usr/bin/socat").is_file(), "socat が必要です");
     let mut cmd = project(dir)?;
@@ -180,11 +181,38 @@ pub(super) fn pi(
     } else {
         "read,bash,edit,write"
     };
-    cmd.args(["--setenv","PI_OFFLINE","1","/bin/sh","-ec",
+    cmd.args(["--setenv", "PI_OFFLINE", "1"]);
+    if let Some(path) = dialog {
+        // ホストが一時ファイルの名前を外すまで、Pi に会話を書かせない。
+        cmd.arg("--ro-bind")
+            .arg(runtime.join("resume.ts"))
+            .arg("/resume.ts")
+            .arg("--bind")
+            .arg(path)
+            .args([
+                "/dialog.jsonl",
+                "--ro-bind",
+                "/usr/bin/sleep",
+                "/usr/bin/sleep",
+                "/bin/sh",
+                "-ec",
+                r#"printf . > /dialog.jsonl
+until [ "$(find /dialog.jsonl -links 0 -print)" = /dialog.jsonl ]; do sleep 0.05; done
+until grep -qx ' ' /dialog.jsonl; do sleep 0.05; done
+exec "$@""#,
+                "init",
+            ]);
+    }
+    cmd.args(["/bin/sh","-ec",
         "socat TCP4-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/api >/dev/null 2>&1 & exec /usr/bin/cli pi enter -- \"$@\"",
         "pi","--agent-dir","/agent","--offline","--no-approve","--no-extensions","--no-mcp","--no-skills",
-        "--no-prompt-templates","--no-themes","--no-session","--tools",tools,"--model"])
+        "--no-prompt-templates","--no-themes","--tools",tools,"--model"])
         .arg(format!("local/{}",p.model)).args(["--thinking",&p.thinking,"--append-system-prompt",&instructions]);
+    if dialog.is_some() {
+        cmd.args(["--session", "/dialog.jsonl", "--extension", "/resume.ts"]);
+    } else {
+        cmd.arg("--no-session");
+    }
     if options.auto {
         cmd.args(["--mode", "rpc"]);
     }

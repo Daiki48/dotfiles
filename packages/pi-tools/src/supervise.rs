@@ -252,6 +252,7 @@ impl Auto<'_> {
             self.binary,
             self.profile,
             self.options,
+            None,
         )?;
         let mut proc = Running(
             cmd.stdin(Stdio::piped())
@@ -653,7 +654,13 @@ impl Auto<'_> {
     }
 }
 
-pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Result<()> {
+pub(super) fn run(
+    dir: &Path,
+    binary: &Path,
+    p: Profile,
+    options: Options,
+    dialog: Option<&mut dialog::Dialog>,
+) -> Result<()> {
     let p = Arc::new(p);
 
     let mut goal = String::new();
@@ -668,6 +675,8 @@ pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Re
     let mut runtime = dir.to_owned();
     if let Some(record) = memory.as_ref().filter(|_| options.resume.is_some()) {
         goal = format!("{}\n{}", record.hint(), goal);
+    }
+    if options.resume.is_some() || dialog.is_some() {
         runtime = dir.join(format!("run-{}", unique()));
         fs::DirBuilder::new().mode(0o700).create(&runtime)?;
         eprintln!(
@@ -690,9 +699,12 @@ pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Re
         eprintln!("時間上限のため未完了。作業場は保持しています");
         std::process::exit(124);
     });
+    if let Some(dialog) = dialog {
+        return dialog.interact(&runtime, binary, &p, &options);
+    }
     if !options.auto {
         ensure!(
-            sandbox::pi(dir, &runtime, binary, &p, &options)?
+            sandbox::pi(dir, &runtime, binary, &p, &options, None)?
                 .status()?
                 .success(),
             "Pi が異常終了しました"
@@ -779,6 +791,8 @@ mod tests {
             json!({"model":"fixture","port":12345,"context":16384,"output":4096,"reserve":4096,"recent":4096,"thinking":"low","requests":4,"seconds":10}),
         )?;
         let options = Options {
+            dialog: false,
+            new_dialog: false,
             save: false,
             resume: None,
             auto: true,
@@ -828,6 +842,8 @@ mod tests {
             json!({"model":"fixture","port":12345,"context":16384,"output":4096,"reserve":4096,"recent":4096,"thinking":"low","requests":4,"seconds":10}),
         )?;
         let options = Options {
+            dialog: false,
+            new_dialog: false,
             save: false,
             resume: None,
             auto: true,

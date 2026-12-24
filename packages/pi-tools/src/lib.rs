@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 mod changes;
+mod dialog;
 mod gateway;
 mod install;
 mod memory;
@@ -31,6 +32,12 @@ pub enum Task {
 
 #[derive(Debug, clap::Args)]
 pub struct Options {
+    /// プロジェクトの対話を自動保存・復元する
+    #[arg(long, conflicts_with_all = ["auto","new_dialog"])]
+    dialog: bool,
+    /// 前の対話を残して新しい作業場から始める
+    #[arg(long, conflicts_with = "auto")]
+    new_dialog: bool,
     /// 標準入力の依頼を RPC で実行する
     #[arg(long)]
     auto: bool,
@@ -71,6 +78,8 @@ pub enum Action {
     Rollback,
     /// 信頼済みの Git リポジトリの HEAD から専用作業場を作る
     Run(Options),
+    /// 現在のプロジェクトの対話記録を空にする
+    ForgetDialog,
     /// 作業場を残して再開記録を消去する
     Forget {
         #[arg(value_parser = memory::id)]
@@ -165,6 +174,28 @@ fn write_new(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+fn new_work(root: &Path) -> Result<PathBuf> {
+    let home = root.parent().context("HOME が必要です")?;
+    let id = unique();
+    let session = root.join(&id);
+    fs::DirBuilder::new().mode(0o700).create(&session)?;
+    let task = session.join("work");
+    ensure!(
+        Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin")
+            .env("HOME", home)
+            .args(["worktree", "add", "--quiet", "--detach"])
+            .arg(&task)
+            .arg("HEAD")
+            .status()?
+            .success(),
+        "専用 worktree の作成に失敗しました"
+    );
+    eprintln!("作業を ~/.pi-local/{id}/work に保持します");
+    Ok(session)
+}
+
 pub fn run(action: Action) -> Result<()> {
     if let Action::Pty(options) = action {
         return pty::run(options);
@@ -191,6 +222,7 @@ pub fn run(action: Action) -> Result<()> {
     match action {
         Action::Install => install::activate(&root, false),
         Action::Rollback => install::activate(&root, true),
+        Action::ForgetDialog => dialog::forget(&root),
         Action::Forget { id } => memory::forget(&root.join(id)),
         Action::Run(mut options) => {
             ensure!(
@@ -216,26 +248,15 @@ pub fn run(action: Action) -> Result<()> {
             profile.validate()?;
             let binary = install::current(&root)?;
             if let Some(id) = &options.resume {
-                return supervise::run(&root.join(id), &binary, profile, options);
+                return supervise::run(&root.join(id), &binary, profile, options, None);
             }
-            let id = unique();
-            let session = root.join(&id);
-            fs::DirBuilder::new().mode(0o700).create(&session)?;
-            let task = session.join("work");
-            ensure!(
-                Command::new("/usr/bin/git")
-                    .env_clear()
-                    .env("PATH", "/usr/bin")
-                    .env("HOME", &home)
-                    .args(["worktree", "add", "--quiet", "--detach"])
-                    .arg(&task)
-                    .arg("HEAD")
-                    .status()?
-                    .success(),
-                "専用 worktree の作成に失敗しました"
-            );
-            eprintln!("作業を ~/.pi-local/{id}/work に保持します");
-            supervise::run(&session, &binary, profile, options)
+            if options.dialog || options.new_dialog {
+                let mut dialog = dialog::Dialog::open(&root, options.new_dialog)?;
+                let dir = dialog.session.clone();
+                return supervise::run(&dir, &binary, profile, options, Some(&mut dialog));
+            }
+            let session = new_work(&root)?;
+            supervise::run(&session, &binary, profile, options, None)
         }
         Action::Pty(_) | Action::Verify | Action::VerifyRequired | Action::Enter { .. } => {
             unreachable!()
