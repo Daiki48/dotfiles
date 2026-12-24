@@ -128,7 +128,7 @@ pub(super) fn project(dir: &Path) -> Result<Command> {
 }
 
 pub(super) fn config(dir: &Path, p: &Profile) -> Result<()> {
-    let settings = json!({"defaultProjectTrust":"never","compaction":{"reserveTokens":p.reserve,"keepRecentTokens":p.recent},"retry":{"enabled":false}});
+    let settings = json!({"defaultProjectTrust":"never","compaction":{"enabled":true,"reserveTokens":p.reserve,"keepRecentTokens":p.recent},"retry":{"enabled":false}});
     let models = json!({"providers":{"local":{"baseUrl":"http://127.0.0.1:8080/v1","api":"openai-completions","apiKey":"local","models":[{
         "id":p.model,"name":p.model,"contextWindow":p.context,"maxTokens":p.output,"reasoning":p.thinking!="off","input":["text"]
     }]}}});
@@ -138,7 +138,13 @@ pub(super) fn config(dir: &Path, p: &Profile) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, options: &Options) -> Result<Command> {
+pub(super) fn pi(
+    dir: &Path,
+    runtime: &Path,
+    binary: &Path,
+    p: &Profile,
+    options: &Options,
+) -> Result<Command> {
     ensure!(Path::new("/usr/bin/socat").is_file(), "socat が必要です");
     let mut cmd = project(dir)?;
     cmd.arg("--ro-bind")
@@ -147,11 +153,11 @@ pub(super) fn pi(dir: &Path, binary: &Path, p: &Profile, options: &Options) -> R
         .arg(binary)
         .arg("/opt/pi")
         .arg("--ro-bind")
-        .arg(dir.join("api"))
+        .arg(runtime.join("api"))
         .arg("/api");
     for file in ["models.json", "settings.json"] {
         cmd.arg("--ro-bind")
-            .arg(dir.join(file))
+            .arg(runtime.join(file))
             .arg(format!("/agent/{file}"));
     }
     let task = options.task.unwrap_or_default();

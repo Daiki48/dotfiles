@@ -1,6 +1,8 @@
 use super::*;
 use changes::{Changes, Snapshot};
+use memory::{Memory, Stage};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::{
     io::{self, BufRead, BufReader, Read},
@@ -225,6 +227,8 @@ impl Options {
 }
 
 struct Auto<'a> {
+    runtime: &'a Path,
+    memory: RefCell<Option<Memory>>,
     dir: &'a Path,
     binary: &'a Path,
     profile: &'a Profile,
@@ -234,8 +238,21 @@ struct Auto<'a> {
 }
 
 impl Auto<'_> {
+    fn record(&self, stage: Stage, changes: Changes) -> Result<()> {
+        if let Some(memory) = self.memory.borrow_mut().as_mut() {
+            memory.update(stage, changes)?;
+        }
+        Ok(())
+    }
+
     fn rpc(&self, prompt: &str, session: &mut Session) -> Result<Outcome> {
-        let mut cmd = sandbox::pi(self.dir, self.binary, self.profile, self.options)?;
+        let mut cmd = sandbox::pi(
+            self.dir,
+            self.runtime,
+            self.binary,
+            self.profile,
+            self.options,
+        )?;
         let mut proc = Running(
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -318,6 +335,9 @@ impl Auto<'_> {
                     stats.tools += 1;
                     let changes = changed()?;
                     let edited = changes.progress();
+                    if edited {
+                        self.record(Stage::Pending, changes)?;
+                    }
                     turn.changed |= edited;
                     turn.tools = true;
                     let (args, _) = calls
@@ -547,7 +567,10 @@ impl Auto<'_> {
             Task::Docs => Scope::NonDocs,
             Task::ReadOnly => Scope::All,
         };
-        let baseline = fingerprint(self.dir, scope)?;
+        let baseline = match self.memory.borrow().as_ref() {
+            Some(memory) => memory.baseline().to_vec(),
+            None => fingerprint(self.dir, scope)?,
+        };
         let original = (task == Task::Docs)
             .then(|| fingerprint(self.dir, Scope::All))
             .transpose()?;
@@ -585,6 +608,7 @@ impl Auto<'_> {
                 (false,"Rust ソースに差分がありません。実装依頼の場合のみ最小の動作を実装し、テストで確認してください。依頼範囲外の編集は禁止です。".into())
             };
             let mut label = "独立 Cargo 検査成功（追加の動作検査なし）";
+            let acceptance_checked = ok && self.options.acceptance.is_some();
             if ok && let Some(path) = &self.options.acceptance {
                 self.metrics.event("acceptance");
                 (ok, diagnosis) = independent(
@@ -603,8 +627,19 @@ impl Auto<'_> {
             }
             if ok {
                 checkpoint(self.dir)?;
+                self.record(Stage::Passed, Changes::default())?;
                 return Ok((summary, label));
             }
+            self.record(
+                if !changed {
+                    Stage::NoChange
+                } else if acceptance_checked {
+                    Stage::AcceptanceFailed
+                } else {
+                    Stage::CargoFailed
+                },
+                Changes::default(),
+            )?;
             self.metrics.event("unverified");
             if n < 2 {
                 self.require_budget()?;
@@ -620,7 +655,7 @@ impl Auto<'_> {
 
 pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Result<()> {
     let p = Arc::new(p);
-    sandbox::config(dir, &p)?;
+
     let mut goal = String::new();
     if options.auto {
         io::stdin().take(32769).read_to_string(&mut goal)?;
@@ -629,9 +664,21 @@ pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Re
             "依頼文を確認してください"
         );
     }
-    let metrics = Arc::new(metrics::Metrics::new(dir, options.metrics)?);
+    let memory = Memory::open(dir, &options)?;
+    let mut runtime = dir.to_owned();
+    if let Some(record) = memory.as_ref().filter(|_| options.resume.is_some()) {
+        goal = format!("{}\n{}", record.hint(), goal);
+        runtime = dir.join(format!("run-{}", unique()));
+        fs::DirBuilder::new().mode(0o700).create(&runtime)?;
+        eprintln!(
+            "再開時の設定と計測先は {}",
+            runtime.file_name().unwrap().to_string_lossy()
+        );
+    }
+    sandbox::config(&runtime, &p)?;
+    let metrics = Arc::new(metrics::Metrics::new(&runtime, options.metrics)?);
     let meter = metrics.clone();
-    let remaining = gateway::start(dir, p.clone(), move |accepted| {
+    let remaining = gateway::start(&runtime, p.clone(), move |accepted| {
         meter.event(if accepted { "request" } else { "budget" });
     })?;
     let start = Instant::now();
@@ -645,12 +692,16 @@ pub(super) fn run(dir: &Path, binary: &Path, p: Profile, options: Options) -> Re
     });
     if !options.auto {
         ensure!(
-            sandbox::pi(dir, binary, &p, &options)?.status()?.success(),
+            sandbox::pi(dir, &runtime, binary, &p, &options)?
+                .status()?
+                .success(),
             "Pi が異常終了しました"
         );
         return Ok(());
     }
     let auto = Auto {
+        runtime: &runtime,
+        memory: RefCell::new(memory),
         dir,
         binary,
         profile: &p,
@@ -728,6 +779,8 @@ mod tests {
             json!({"model":"fixture","port":12345,"context":16384,"output":4096,"reserve":4096,"recent":4096,"thinking":"low","requests":4,"seconds":10}),
         )?;
         let options = Options {
+            save: false,
+            resume: None,
             auto: true,
             task: Some(task),
             metrics: false,
@@ -737,6 +790,8 @@ mod tests {
         };
         let metrics = metrics::Metrics::new(tmp.path(), false)?;
         let runner = Auto {
+            runtime: tmp.path(),
+            memory: RefCell::new(None),
             dir: tmp.path(),
             binary: Path::new("fixture"),
             profile: &p,
@@ -773,6 +828,8 @@ mod tests {
             json!({"model":"fixture","port":12345,"context":16384,"output":4096,"reserve":4096,"recent":4096,"thinking":"low","requests":4,"seconds":10}),
         )?;
         let options = Options {
+            save: false,
+            resume: None,
             auto: true,
             task: None,
             metrics: true,
@@ -782,6 +839,8 @@ mod tests {
         };
         let metrics = metrics::Metrics::new(tmp.path(), true)?;
         let auto = Auto {
+            runtime: tmp.path(),
+            memory: RefCell::new(None),
             dir: tmp.path(),
             binary: Path::new("fixture"),
             profile: &p,
