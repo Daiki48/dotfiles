@@ -2,6 +2,10 @@
 
 Linux x86_64 向け。Pi が対話、編集、履歴管理を行い、Rust CLI が実行環境、推論経路、予算、検証を管理する。既存の Pi、Codex、Claude Code の設定は変更しない。
 
+## Python のテスト
+
+ホストに `/usr/bin/python3` と標準ライブラリがあれば、Pi の作業場で `python3 -B -m unittest` を実行できる。システムの実行ファイルを読み取り専用で渡し、通常の import で作業場にキャッシュが残らないよう `PYTHONDONTWRITEBYTECODE=1` を設定する。ホーム内の仮想環境やパッケージキャッシュは共有しない。ネットワーク分離と Git 管理領域の保護は従来どおり。Python がないホストでも Rust の作業は可能。自動実行の完了判定に Python のテストは追加されない。
+
 ## 導入と更新
 
 信頼できるホストで Git、認証済みの gh、GNU tar、Bubblewrap、socat、Bash、GNU coreutils、findutils、GCC と開発用ヘッダー、rustup の stable（rustfmt、Clippy 込み）を用意する。user namespace と [Landlock](https://docs.kernel.org/userspace-api/landlock.html) ABI 2 以上を利用できることが必要。以下ではビルドした CLI を絶対パスで参照する。

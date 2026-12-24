@@ -90,7 +90,7 @@ pub(super) fn project(dir: &Path) -> Result<Command> {
         .nth(2)
         .context("不明な toolchain")?;
     let mut cmd = base()?;
-    let tools = "sh bash cat head tail rg fd find grep sort sed awk tr cut wc ls pwd sha256sum mkdir cp mv touch printf diff basename dirname gcc cc as ld ar make socat timeout";
+    let tools = "sh bash cat head tail rg fd find grep sort sed awk tr cut wc ls pwd sha256sum mkdir cp mv touch printf diff basename dirname gcc cc as ld ar make socat timeout python3";
     for file in tools.split_whitespace() {
         let path = format!("/usr/bin/{file}");
         if Path::new(&path).exists() {
@@ -104,6 +104,9 @@ pub(super) fn project(dir: &Path) -> Result<Command> {
         .arg(env::current_exe()?)
         .arg("/usr/bin/cli")
         .args([
+            "--setenv",
+            "PYTHONDONTWRITEBYTECODE",
+            "1",
             "--setenv",
             "CARGO_NET_OFFLINE",
             "true",
@@ -256,6 +259,41 @@ fn isolated_project() -> Result<()> {
     assert!(output.status.success());
     assert_eq!(fs::read(dir.join("outside"))?, b"synthetic");
     assert_eq!(fs::read(dir.join("work/result"))?, b"allowed");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Linux の user namespace、bubblewrap、stable toolchain とシステム Python 3 が必要"]
+fn isolated_python_unittest() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let work = dir.join("work");
+    fs::create_dir(&work)?;
+    write_new(&work.join(".git"), b"outside", 0o600)?;
+    write_new(
+        &work.join("test_limit.py"),
+        br#"import unittest
+from limit import cap
+
+class TestLimit(unittest.TestCase):
+    def test_upper(self):
+        self.assertEqual(cap(19), 12)
+"#,
+        0o600,
+    )?;
+    for (method, success) in [("max", false), ("min", true)] {
+        fs::write(
+            work.join("limit.py"),
+            format!("def cap(value): return {method}(value, 12)\n"),
+        )?;
+        let result = project(dir)?.args(["python3", "-m", "unittest"]).output()?;
+        let report = String::from_utf8(result.stderr)?;
+        assert!(report.contains("Ran 1 test"), "{report}");
+        assert_eq!(result.status.success(), success, "{report}");
+        assert!(report.contains(if success { "OK" } else { "AssertionError" }));
+        assert!(!work.join("__pycache__").exists());
+    }
     Ok(())
 }
 
