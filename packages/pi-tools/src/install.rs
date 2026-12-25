@@ -7,7 +7,13 @@ struct Release {
     archive: &'static str,
     executable: &'static str,
 }
-const RELEASES: [Release; 2] = [
+// 先頭が導入版、次が復旧版。以前の復旧版を使用中の環境でも更新前に起動できるようにする。
+const RELEASES: [Release; 3] = [
+    Release {
+        version: "1.11.0",
+        archive: "347e2f9f2a33eca08b60587e227ea9262772bf1f344708a9b7fc31f7d2bcb6ba",
+        executable: "474ace3daec0a3cf4af2e29f5104154db325e7778d260ddb4721ea227db3c0ba",
+    },
     Release {
         version: "1.10.0",
         archive: "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82",
@@ -138,10 +144,18 @@ pub(super) fn activate(root: &Path, rollback: bool) -> Result<()> {
 #[test]
 fn corrupted_candidate_keeps_active_version() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let active = tmp.path().join("active");
-    write_new(&active, b"1.9.0", 0o600)?;
-    write_new(&tmp.path().join("pi-1.10.0"), b"invalid", 0o700)?;
-    assert!(activate(tmp.path(), false).is_err());
-    assert_eq!(fs::read_to_string(active)?, "1.9.0");
+    for rollback in [false, true] {
+        let root = tmp
+            .path()
+            .join(if rollback { "rollback" } else { "install" });
+        fs::create_dir(&root)?;
+        let active = root.join("active");
+        let previous = RELEASES[usize::from(!rollback)].version;
+        let candidate = RELEASES[usize::from(rollback)].version;
+        write_new(&active, previous.as_bytes(), 0o600)?;
+        write_new(&root.join(format!("pi-{candidate}")), b"invalid", 0o700)?;
+        assert!(activate(&root, rollback).is_err());
+        assert_eq!(fs::read_to_string(active)?, previous);
+    }
     Ok(())
 }
