@@ -18,10 +18,10 @@ CLI="$PWD/target/release/cli"
 "$CLI" pi install
 ```
 
-[公式配布](https://github.com/earendil-works/pi/releases/tag/v1.10.0)の Linux x64 版を使う。追加の Node.js、Bun、npm は不要。初回はアーカイブと抽出した実行ファイルの SHA-256 を固定値と照合し、隔離内で版を確認してから使用版を切り替える。実行時もバイナリを照合する。取得・検証に失敗した場合は使用版を維持する。検証不能な版への切替は行わない。
+[公式配布](https://github.com/earendil-works/pi/releases/tag/v1.11.0)の Linux x64 版を使う。追加の Node.js、Bun、npm は不要。初回はアーカイブと抽出した実行ファイルの SHA-256 を固定値と照合し、隔離内で版を確認してから使用版を切り替える。実行時もバイナリを照合する。取得・検証に失敗した場合は使用版を維持する。検証不能な版への切替は行わない。
 
-- 更新は dotfiles の更新後に再ビルドし、明示的に `pi install` を実行する。同じ版は再利用する。
-- `"$CLI" pi rollback` は固定した復旧版 1.9.0 に切り替える。手元にない場合は公式配布から検証して取得する。再度 `pi install` で 1.10.0 に戻る。
+- 更新は dotfiles の更新後に再ビルドし、明示的に `pi install` を実行する。同じ版は再利用する。旧版とローカル設定は保持する。起動中の対話には終了後の再起動で反映する。
+- `"$CLI" pi rollback` は固定した復旧版 1.10.0 に切り替える。手元にない場合は公式配布から検証して取得する。再度 `pi install` で 1.11.0 に戻る。
 - 破損した候補は使用中でないことを確認し、該当ファイルだけを `codex-trash put --reason '破損した取得物' <対象>` で退避してから再取得する。
 
 ## 非公開の設定
@@ -184,7 +184,7 @@ test "$result" = blue
 
 ### 自動要約と作業場を選んだ再開
 
-[Pi の履歴圧縮](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/compaction.md)は実行中に有効。履歴が `context - reserve` を超えると古い部分を要約し、直近の履歴を `recent` を目安に残す。要約もローカル推論の予算を使う。自動実装は `--no-session` で起動し、圧縮した本文も次回には渡さない。
+[Pi の履歴圧縮](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/docs/compaction.md)は実行中に有効。履歴が `context - reserve` を超えると古い部分を要約し、直近の履歴を `recent` を目安に残す。要約もローカル推論の予算を使う。自動実装は `--no-session` で起動し、圧縮した本文も次回には渡さない。
 
 自動実装で次回も同じ作業を続けたい場合だけ `--save` を付ける。通常の起動では再開記録を作成・検索しない。従来の作業場と検査時のコピーはどちらでも残る。
 
